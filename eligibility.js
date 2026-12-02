@@ -45,9 +45,13 @@
  *   node eligibility.js --address 0xAlamatEVM [--json]
  *   node eligibility.js --account [--json]     # dari token di .env
  *   node eligibility.js --receipt <receiptId>  # cek registrasi (read-only)
- *   node eligibility.js --selftest             # codec seroval offline
+ *   node eligibility.js --file wallets.txt [--json] [--out hasil.json|hasil.csv] [--concurrency 3]
+ *   node eligibility.js --batch wallets.txt    # alias --file
+ *   node eligibility.js wallets.txt            # posisional .txt/.csv/.json = file batch
+ *   node eligibility.js --selftest             # codec seroval + parser file offline
  *
- * Exit code: 0 = ELIGIBLE · 1 = TIDAK ELIGIBLE · 2 = BELUM TAHU / INCOMPLETE / ERROR
+ * Exit code single: 0 = ELIGIBLE · 1 = TIDAK ELIGIBLE · 2 = BELUM TAHU / INCOMPLETE / ERROR
+ * Exit code batch: 2 bila ada BELUM TAHU/INVALID/error · 0 bila >=1 ELIGIBLE (dan bersih) · 1 bila semua TIDAK
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -304,7 +308,7 @@ export function xpTier(xp) {
 
 const isEvmAddress = (s) => typeof s === "string" && /^0x[0-9a-fA-F]{40}$/.test(s.trim());
 
-async function checkAddress(q, address) {
+export async function checkAddress(q, address) {
   // Sama seperti J() di bundle: dua panggilan paralel, allSettled.
   const [g, b] = await Promise.allSettled([
     q.call(FN.game, { address }),
@@ -332,7 +336,7 @@ async function checkAddress(q, address) {
   return { address, game, gameError, base, baseError, verdict };
 }
 
-function verdictLabel(r) {
+export function verdictLabel(r) {
   if (r.gameError && /Multiple accounts/i.test(r.gameError)) return "BELUM TAHU";
   if (!r.verdict.checked) return "BELUM TAHU";
   if (!r.verdict.complete) return r.verdict.eligible ? "BELUM TAHU" : "BELUM TAHU";
@@ -385,6 +389,305 @@ function printHuman(r) {
   console.log(`Catatan: snapshot Season 01 sudah diambil (Dec 1, menurut situs). $QYRO belum claimable; XP bukan jaminan nilai.`);
 }
 
+
+// ------------------------------------------------------------ parser file wallet (batch)
+export const ADDRESS_RE = /0x[0-9a-fA-F]{40}/;
+export const ADDRESS_RE_G = /0x[0-9a-fA-F]{40}/g;
+
+function cleanLabel(raw) {
+  if (raw === null || raw === undefined) return "";
+  let t = String(raw).trim();
+  // buang pemisah di ujung: koma, titik koma, tab, pagar komentar
+  t = t.replace(/[\s,;:\t]+$/g, "").replace(/^[\s,;:\t]+/g, "").trim();
+  if (t.startsWith("#")) t = t.slice(1).trim();
+  return t;
+}
+
+function extractFromText(text, fallbackLabel = "") {
+  const m = String(text).match(ADDRESS_RE);
+  if (!m) return null;
+  const address = m[0];
+  const idx = String(text).indexOf(address);
+  const before = cleanLabel(String(text).slice(0, idx));
+  // label: utamakan teks sebelum alamat, kalau kosong pakai fallback
+  return { label: before || fallbackLabel || "", address };
+}
+
+// Parse satu baris CSV menghormati quote "..."
+export function parseCsvLine(line) {
+  const cells = [];
+  let cur = "";
+  let inQ = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQ) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i++; }
+        else inQ = false;
+      } else cur += ch;
+    } else if (ch === '"') inQ = true;
+    else if (ch === ",") { cells.push(cur); cur = ""; }
+    else cur += ch;
+  }
+  cells.push(cur);
+  return cells.map((c) => c.trim());
+}
+
+function dedupeAndCollect(rawEntries) {
+  // rawEntries: [{label, address|null, raw}]
+  const seen = new Map();
+  const entries = [];
+  const invalid = [];
+  let duplicates = 0;
+  for (const item of rawEntries) {
+    if (!item.address || !isEvmAddress(item.address)) {
+      invalid.push({ label: item.label || "", address: item.address || "", raw: item.raw || "", verdict: "INVALID", error: item.error || "tidak ada alamat EVM valid (0x + 40 hex)" });
+      continue;
+    }
+    const key = item.address.toLowerCase();
+    if (seen.has(key)) { duplicates++; continue; }
+    seen.set(key, true);
+    entries.push({ label: item.label || "", address: item.address });
+  }
+  return { entries, invalid, duplicates };
+}
+
+export function parseTxtContent(content) {
+  const raw = [];
+  for (const lineRaw of String(content).split(/\r?\n/)) {
+    const line = lineRaw.trim();
+    if (!line) continue;
+    if (line.startsWith("#")) continue;
+    const found = extractFromText(line);
+    if (!found) raw.push({ label: "", address: null, raw: line });
+    else raw.push({ label: found.label, address: found.address, raw: line });
+  }
+  return dedupeAndCollect(raw);
+}
+
+export function parseCsvContent(content) {
+  const lines = String(content).split(/\r?\n/).filter((l) => l.trim() !== "");
+  if (!lines.length) return { entries: [], invalid: [], duplicates: 0 };
+  const firstCells = parseCsvLine(lines[0]);
+  const lower = firstCells.map((c) => c.toLowerCase());
+  const addrIdx = lower.findIndex((c) => /address|wallet|evm/.test(c));
+  const hasHeader = addrIdx >= 0 || lower.some((c) => /label|name|nama/.test(c));
+  const raw = [];
+  if (hasHeader) {
+    const aIdx = addrIdx >= 0 ? addrIdx : 0;
+    const labelIdx = lower.findIndex((c) => /label|name|nama/.test(c));
+    for (const line of lines.slice(1)) {
+      if (line.trim().startsWith("#")) continue;
+      const cells = parseCsvLine(line);
+      const addrCell = cells[aIdx] || "";
+      const m = addrCell.match(ADDRESS_RE) || line.match(ADDRESS_RE);
+      // label: kolom label/name bila ada, selain itu kolom pertama yang bukan kolom alamat
+      let label = "";
+      if (labelIdx >= 0) label = cells[labelIdx] || "";
+      else {
+        const other = cells.find((c, i) => i !== aIdx && c && !ADDRESS_RE.test(c));
+        label = other || "";
+      }
+      if (!m) raw.push({ label: cleanLabel(label), address: null, raw: line });
+      else raw.push({ label: cleanLabel(label), address: m[0], raw: line });
+    }
+  } else {
+    for (const line of lines) {
+      if (line.trim().startsWith("#")) continue;
+      const cells = parseCsvLine(line);
+      const m = line.match(ADDRESS_RE);
+      if (!m) { raw.push({ label: "", address: null, raw: line }); continue; }
+      const labelCell = cells.find((c) => c && !ADDRESS_RE.test(c));
+      raw.push({ label: cleanLabel(labelCell || ""), address: m[0], raw: line });
+    }
+  }
+  return dedupeAndCollect(raw);
+}
+
+export function parseJsonContent(content) {
+  const data = JSON.parse(String(content));
+  const raw = [];
+  if (Array.isArray(data)) {
+    for (const el of data) {
+      if (typeof el === "string") {
+        const m = el.match(ADDRESS_RE);
+        if (!m) raw.push({ label: "", address: null, raw: el });
+        else {
+          const found = extractFromText(el);
+          raw.push({ label: found ? found.label : "", address: m[0], raw: el });
+        }
+      } else if (el && typeof el === "object") {
+        const label = el.label || el.name || el.nama || "";
+        let addr = null;
+        for (const k of ["address", "wallet", "evm", "evm_address", "ethereum_address"]) {
+          if (typeof el[k] === "string" && ADDRESS_RE.test(el[k])) { addr = el[k].match(ADDRESS_RE)[0]; break; }
+        }
+        if (!addr) {
+          for (const v of Object.values(el)) {
+            if (typeof v === "string" && ADDRESS_RE.test(v)) { addr = v.match(ADDRESS_RE)[0]; break; }
+          }
+        }
+        if (!addr) raw.push({ label: String(label || ""), address: null, raw: JSON.stringify(el) });
+        else raw.push({ label: String(label || ""), address: addr, raw: JSON.stringify(el) });
+      } else {
+        raw.push({ label: "", address: null, raw: String(el) });
+      }
+    }
+  } else if (data && typeof data === "object") {
+    for (const [k, v] of Object.entries(data)) {
+      const vs = typeof v === "string" ? v : JSON.stringify(v);
+      const m = vs.match(ADDRESS_RE);
+      if (!m) raw.push({ label: k, address: null, raw: `${k}: ${vs}` });
+      else raw.push({ label: k, address: m[0], raw: `${k}: ${vs}` });
+    }
+  } else {
+    throw new Error("JSON harus array atau objek {label: address}");
+  }
+  return dedupeAndCollect(raw);
+}
+
+export function parseWalletContent(content, filePath = "") {
+  const ext = path.extname(String(filePath)).toLowerCase();
+  if (ext === ".json") return parseJsonContent(content);
+  if (ext === ".csv") return parseCsvContent(content);
+  // .txt dan default: coba JSON bila konten diawali [ atau {
+  const trimmed = String(content).trim();
+  if (ext === ".txt" || ext === "") {
+    if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+      try { return parseJsonContent(content); } catch { /* jatuh ke txt */ }
+    }
+    // csv berkemungkinan bila banyak koma & header address — tetap aman di txt parser karena regex sama
+    return parseTxtContent(content);
+  }
+  return parseTxtContent(content);
+}
+
+export function parseWalletFile(filePath) {
+  const content = fs.readFileSync(filePath, "utf8");
+  return parseWalletContent(content, filePath);
+}
+
+function shortAddress(a) {
+  if (!a || a.length < 10) return a || "-";
+  return `${a.slice(0, 6)}…${a.slice(-4)}`;
+}
+
+function csvEscape(v) {
+  const s = v === null || v === undefined ? "" : String(v);
+  if (/[",\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+function toBatchResult(entry, r) {
+  const label = verdictLabel(r);
+  const error = r.gameError || r.baseError || "";
+  // bila salah satu error tapi vonis tetap dihitung, gabungkan
+  const combinedError = [r.gameError, r.baseError].filter(Boolean).join(" | ");
+  return {
+    label: entry.label || "",
+    address: entry.address,
+    verdict: label,
+    xp: r.game ? Number(r.game.xp || 0) : 0,
+    game_total: r.game && r.game.allowed ? Number(r.game.total || 0) : 0,
+    base_tx: r.base ? Number(r.base.transactions || 0) : 0,
+    base_tokens: r.base ? Number(r.base.tokens || 0) : 0,
+    total: r.verdict ? Number(r.verdict.total || 0) : 0,
+    error: combinedError || error || "",
+    game: r.game || null,
+    base: r.base || null,
+    complete: r.verdict ? r.verdict.complete : false,
+  };
+}
+
+async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile = null } = {}) {
+  const { entries, invalid } = parsed;
+  const conc = Math.min(10, Math.max(1, Math.floor(concurrency) || 3));
+  const results = new Array(entries.length);
+  let nextIdx = 0;
+  const logHuman = (...a) => (jsonOut ? console.error(...a) : console.log(...a));
+
+  async function worker() {
+    while (true) {
+      const i = nextIdx++;
+      if (i >= entries.length) break;
+      const entry = entries[i];
+      try {
+        const r = await checkAddress(q, entry.address);
+        results[i] = toBatchResult(entry, r);
+      } catch (e) {
+        results[i] = {
+          label: entry.label || "", address: entry.address, verdict: "BELUM TAHU",
+          xp: 0, game_total: 0, base_tx: 0, base_tokens: 0, total: 0,
+          error: String(e?.message || e), game: null, base: null, complete: false,
+        };
+      }
+      // jeda kecil wajar antar cek per worker
+      if (nextIdx < entries.length) await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(conc, entries.length || 1) }, () => worker()));
+
+  const invalidResults = invalid.map((inv) => ({
+    label: inv.label || "", address: inv.address || inv.raw || "", verdict: "INVALID",
+    xp: 0, game_total: 0, base_tx: 0, base_tokens: 0, total: 0,
+    error: inv.error || "invalid", raw: inv.raw || "",
+  }));
+  const allResults = [...results, ...invalidResults];
+
+  const eligible = results.filter((r) => r.verdict === "ELIGIBLE");
+  const summary = {
+    total: allResults.length,
+    checked: results.length,
+    eligible: eligible.length,
+    notEligible: results.filter((r) => r.verdict === "TIDAK ELIGIBLE").length,
+    unknown: results.filter((r) => r.verdict === "BELUM TAHU").length,
+    invalid: invalidResults.length,
+    duplicatesSkipped: parsed.duplicates || 0,
+    totalAllocationEligible: eligible.reduce((sum, r) => sum + (r.total || 0), 0),
+  };
+
+  // --out
+  if (outFile) {
+    const ext = path.extname(outFile).toLowerCase();
+    if (ext === ".csv") {
+      const header = "label,address,verdict,xp,game_total,base_tx,base_tokens,total,error";
+      const rows = allResults.map((r) => [r.label, r.address, r.verdict, r.xp, r.game_total, r.base_tx, r.base_tokens, r.total, r.error].map(csvEscape).join(","));
+      fs.writeFileSync(outFile, header + "\n" + rows.join("\n") + "\n");
+    } else {
+      // default json
+      fs.writeFileSync(outFile, JSON.stringify({ summary, results: allResults }, null, 2) + "\n");
+    }
+    logHuman(`Hasil lengkap disimpan ke ${outFile}`);
+  }
+
+  if (jsonOut) {
+    console.log(JSON.stringify({ summary, results: allResults }, null, 2));
+  } else {
+    console.log(`\n═══ QYROLABS · CEK BATCH ${results.length} WALLET (concurrency ${conc}) ═══`);
+    // tabel ringkas
+    const rows = allResults.map((r) => ({
+      label: (r.label || "-").slice(0, 18),
+      addr: shortAddress(r.address),
+      verdict: r.verdict,
+      xp: String(r.xp ?? 0),
+      total: String(r.total ?? 0),
+      base: r.verdict === "INVALID" ? "-" : `${r.base_tx} tx/${r.base_tokens} tok`,
+      note: (r.error || "").slice(0, 60),
+    }));
+    const wLabel = Math.max(5, ...rows.map((r) => r.label.length));
+    const wVerdict = Math.max(7, ...rows.map((r) => r.verdict.length));
+    for (const r of rows) {
+      console.log(`${r.label.padEnd(wLabel)}  ${r.addr}  ${r.verdict.padEnd(wVerdict)}  XP ${r.xp.padStart(6)}  Total ${r.total.padStart(6)} $QYRO  Base ${r.base}${r.note ? `  — ${r.note}` : ""}`);
+    }
+    if (parsed.duplicates) console.log(`(duplikat dilewati: ${parsed.duplicates})`);
+    console.log(`\nRINGKASAN: total dicek ${summary.checked} · ELIGIBLE ${summary.eligible} · TIDAK ${summary.notEligible} · BELUM TAHU ${summary.unknown} · INVALID ${summary.invalid} · total alokasi eligible ${summary.totalAllocationEligible.toLocaleString("en-US")} $QYRO`);
+  }
+
+  if (summary.unknown > 0 || summary.invalid > 0 || results.some((r) => r.error)) return 2;
+  if (summary.eligible >= 1) return 0;
+  return 1;
+}
+
 // ------------------------------------------------------------ selftest
 function selftest() {
   const sample = {
@@ -422,7 +725,41 @@ function selftest() {
   console.assert(vInc.checked === true && vInc.complete === false, vInc);
   console.assert(xpTier(7338).tier.name === "Initiate", xpTier(7338));
   console.assert(xpTier(26000).tier.name === "Vanguard", xpTier(26000));
-  console.log("SELFTEST OK — seroval codec + logika vonis oe() cocok ✔");
+  // --- parser file wallet (offline) ---
+  const A1 = "0x1111111111111111111111111111111111111111";
+  const A2 = "0x000000000000000000000000000000000000dEaD";
+  const A2low = "0x000000000000000000000000000000000000dead";
+  const txtSample = [
+    "# komentar diabaikan",
+    "",
+    A1,
+    `utama,${A2}`,
+    `cadangan ${A1} `,
+    `${A2low} # duplikat beda case dari A2`,
+    "baris-rusak-tanpa-alamat",
+    `${A1} # komentar sesudah alamat`,
+  ].join("\n");
+  const pt = parseTxtContent(txtSample);
+  console.assert(pt.entries.length === 2, pt);
+  console.assert(pt.entries[0].address === A1 && pt.entries[1].address === A2, pt);
+  console.assert(pt.entries[1].label === "utama", pt);
+  console.assert(pt.invalid.length === 1 && pt.invalid[0].verdict === "INVALID", pt);
+  console.assert(pt.duplicates >= 2, pt);
+  const csvSample = "label,address\nfoo," + A1 + "\nbar," + A2 + "\n";
+  const pc = parseCsvContent(csvSample);
+  console.assert(pc.entries.length === 2 && pc.entries[0].label === "foo" && pc.entries[1].label === "bar", pc);
+  const csvNoHead = A1 + ",foo\n" + A2 + "\n";
+  const pc2 = parseCsvContent(csvNoHead);
+  console.assert(pc2.entries.length === 2, pc2);
+  const pj1 = parseJsonContent(JSON.stringify([A1, { label: "dua", address: A2 }, "rusak"]));
+  console.assert(pj1.entries.length === 2 && pj1.entries[1].label === "dua" && pj1.invalid.length === 1, pj1);
+  const pj2 = parseJsonContent(JSON.stringify({ dompet1: A1, dompet2: A2 }));
+  console.assert(pj2.entries.length === 2 && pj2.entries[0].label === "dompet1", pj2);
+  const pj3 = parseJsonContent(JSON.stringify([{ name: "tiga", wallet: A1 }]));
+  console.assert(pj3.entries.length === 1 && pj3.entries[0].label === "tiga", pj3);
+  const pw = parseWalletContent(txtSample, "wallets.txt");
+  console.assert(pw.entries.length === 2, pw);
+  console.log("SELFTEST OK — seroval codec + logika vonis oe() + parser file (txt/csv/json, dedup, invalid) cocok ✔");
   return 0;
 }
 
@@ -435,12 +772,19 @@ Pakai:
   node eligibility.js --address 0xAlamatEVM [--json]
   node eligibility.js --account [--json]
   node eligibility.js --receipt <receiptId> [--json]
+  node eligibility.js --file wallets.txt [--json] [--out hasil.json|hasil.csv] [--concurrency 3]
+  node eligibility.js --batch wallets.txt [--json] [--out hasil.csv]
+  node eligibility.js wallets.txt [--json]
   node eligibility.js --selftest
 
 Mode address = mode ASLI situs /eligibility: publik, tanpa login,
 tanpa token. Mode --account membaca dashboard pakai token sesi dari
 .env (QYRO_ACCESS_TOKEN/QYRO_REFRESH_TOKEN) lalu mengecek
-ethereum_address yang tersimpan di profilmu lewat mode address.`);
+ethereum_address yang tersimpan di profilmu lewat mode address.
+Mode batch (--file/--batch/file posisional .txt/.csv/.json): cek banyak
+wallet dari file, concurrency default 3 (1-10).
+Exit code single: 0 ELIGIBLE · 1 TIDAK · 2 BELUM TAHU/error.
+Exit code batch: 2 bila ada BELUM TAHU/INVALID/error · 0 bila >=1 ELIGIBLE · 1 bila semua TIDAK.`);
 }
 
 async function main() {
@@ -469,6 +813,34 @@ async function main() {
     else if (r && r.__error__) console.log(`Registrasi tidak ditemukan / error: ${r.__error__}`);
     else console.log(`Registrasi ditemukan:\n${JSON.stringify(r, null, 2)}`);
     return r && !r.__error__ ? 0 : 2;
+  }
+
+  // Mode batch dari file: --file / --batch / posisional .txt/.csv/.json
+  let batchFile = null;
+  const fi = args.indexOf("--file");
+  if (fi >= 0) batchFile = args[fi + 1] || null;
+  const bi = args.indexOf("--batch");
+  if (bi >= 0 && !batchFile) batchFile = args[bi + 1] || null;
+  if (!batchFile) {
+    const posFile = args.find((a) => /\.(txt|csv|json)$/i.test(a) && !a.startsWith("--"));
+    if (posFile) batchFile = posFile;
+  }
+  if (batchFile || args.includes("--file") || args.includes("--batch")) {
+    if (!batchFile) { console.error("--file/--batch butuh <path file>"); return 2; }
+    if (!fs.existsSync(batchFile)) { console.error(`File tidak ditemukan: ${batchFile}`); return 2; }
+    let parsed;
+    try { parsed = parseWalletFile(batchFile); }
+    catch (e) { console.error(`Gagal parse file ${batchFile}: ${e.message}`); return 2; }
+    const oi = args.indexOf("--out");
+    const outFile = oi >= 0 ? (args[oi + 1] || null) : null;
+    const ci = args.indexOf("--concurrency");
+    let concurrency = 3;
+    if (ci >= 0) concurrency = Math.min(10, Math.max(1, parseInt(args[ci + 1], 10) || 3));
+    if (!parsed.entries.length && !parsed.invalid.length) {
+      console.error(`File ${batchFile} kosong / tidak ada entri.`);
+      return 2;
+    }
+    return runBatch(q, parsed, { concurrency, jsonOut, outFile });
   }
 
   // Tentukan alamat target

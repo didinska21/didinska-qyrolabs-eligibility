@@ -1,0 +1,20 @@
+# Contoh file wallet untuk cek batch QyroLabs eligibility
+# Satu alamat per baris. Baris kosong & baris mulai # diabaikan.
+# Format yang didukung:
+#   0xAlamatEVM
+#   label,0xAlamatEVM
+#   label 0xAlamatEVM
+#   0xAlamatEVM # komentar
+#
+# Alamat di bawah ini CONTOH AMAN (alamat nol & alamat burn terkenal),
+# bukan alamat pribadi siapa pun — ganti dengan alamatmu sendiri.
+#
+# Cara pakai:
+#   cp wallets.example.txt wallets.txt   # lalu edit wallets.txt
+#   node eligibility.js --file wallets.txt
+#   node eligibility.js --file wallets.txt --out hasil.csv
+#   node eligibility.js --file wallets.txt --json --concurrency 3
+
+0x0000000000000000000000000000000000000000
+burn,0x000000000000000000000000000000000000dEaD
+contoh 0x0000000000000000000000000000000000000000 # duplikat dari baris pertama — akan dicek sekali saja

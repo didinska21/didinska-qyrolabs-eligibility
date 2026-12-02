@@ -29,10 +29,11 @@ beda dari tier badge lama.)
 ## Jalanin
 
 ```bash
-node eligibility.js --selftest                 # tes codec offline
+node eligibility.js --selftest                 # tes codec + parser file offline
 node eligibility.js 0xAlamatEVMMu              # cek (mode utama)
 node eligibility.js --address 0xAlamatEVMMu --json
 node eligibility.js --receipt <receiptId>      # cek status registrasi airdrop
+node eligibility.js --file wallets.txt         # cek BANYAK wallet dari file
 ```
 
 Exit code: `0` = ELIGIBLE · `1` = TIDAK ELIGIBLE · `2` = BELUM TAHU /
@@ -49,6 +50,68 @@ Total       : 0 $QYRO
   • QyroLabs Season 01 : tidak ditemukan di snapshot (0 $QYRO) · XP 0 · rank Initiate …
   • Base active-user   : 0 $QYRO · 0 tx di Base …
 ```
+
+## Multi wallet dari file
+
+Punya banyak wallet? Nggak usah cek satu-satu. Siapkan file daftar
+alamat, lalu cek semuanya sekaligus — tetap read-only ke 2 serverFn
+publik yang sama, dengan concurrency terbatas (default 3, bisa diatur
+1–10) plus jeda kecil antar cek biar wajar.
+
+Contoh `wallets.txt` (ada juga `wallets.example.txt` di repo ini):
+
+```text
+# baris komentar & baris kosong diabaikan
+0xAlamatPertamaKamu
+utama,0xAlamatKeduaKamu
+cadangan 0xAlamatKetigaKamu
+0xAlamatKeempatKamu # komentar sesudah alamat juga boleh
+```
+
+Format file yang didukung:
+
+- **`.txt`** — satu alamat per baris: `0x...`, `label,0x...`,
+  `label 0x...`, atau `0x... # komentar`.
+- **`.csv`** — kalau ada header, kolom `address`/`wallet`/`evm` yang
+  dipakai (kolom lain pertama jadi label); tanpa header, kolom yang
+  mengandung alamat `0x...` yang diambil.
+- **`.json`** — array string `["0x...", ...]`, array objek
+  `[{"label": "utama", "address": "0x..."}]` / `[{"name": "...", "wallet": "0x..."}]`,
+  atau objek `{"utama": "0x...", "cadangan": "0x..."}`.
+
+Aturan mainnya:
+
+- Alamat diambil pakai pola `0x` + 40 karakter hex. Baris/entri tanpa
+  alamat valid dicatat sebagai **INVALID** — tidak crash, tidak dibuang
+  diam-diam, dan ikut tampil di hasil + ringkasan.
+- **Duplikat dicek sekali saja** (case-insensitive — alamat yang sama
+  dengan checksum beda huruf besar/kecil tetap satu), label & urutan
+  pertama yang dipertahankan.
+
+Perintah batch:
+
+```bash
+node eligibility.js --file wallets.txt
+node eligibility.js --batch wallets.txt                       # alias --file
+node eligibility.js wallets.txt                               # nama file posisional juga bisa
+node eligibility.js --file wallets.txt --json                 # output JSON {summary, results}
+node eligibility.js --file wallets.txt --out hasil.json       # simpan hasil lengkap (JSON)
+node eligibility.js --file wallets.txt --out hasil.csv        # simpan hasil lengkap (CSV)
+node eligibility.js --file wallets.txt --concurrency 5        # paralel 5 (maks 10)
+```
+
+`--out` CSV kolomnya: `label,address,verdict,xp,game_total,base_tx,base_tokens,total,error`.
+
+Output batch = tabel ringkas per alamat (label, alamat singkat, vonis,
+XP, total $QYRO, Base tx/tokens, catatan error) + **RINGKASAN** di
+akhir: total dicek, ELIGIBLE berapa, TIDAK berapa, BELUM TAHU berapa,
+INVALID berapa, dan jumlah alokasi dari yang eligible.
+
+Exit code batch (beda dari mode single):
+
+- `2` — ada BELUM TAHU / INVALID / error di batch itu.
+- `0` — bersih dan minimal 1 wallet ELIGIBLE.
+- `1` — semua wallet TIDAK ELIGIBLE.
 
 ## Mode akun (opsional, `--account`)
 

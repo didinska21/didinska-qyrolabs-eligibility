@@ -50,6 +50,9 @@
  *   node eligibility.js wallets.txt            # posisional .txt/.csv/.json = file batch
  *   node eligibility.js --selftest             # codec seroval + parser file offline
  *
+ * Format hasil utama (permintaan Bos):
+ *   total allocation | address | base elig/tidak | qyro elig/tidak
+ *
  * Exit code single: 0 = ELIGIBLE · 1 = TIDAK ELIGIBLE · 2 = BELUM TAHU / INCOMPLETE / ERROR
  * Exit code batch: 2 bila ada BELUM TAHU/INVALID/error · 0 bila >=1 ELIGIBLE (dan bersih) · 1 bila semua TIDAK
  */
@@ -343,8 +346,43 @@ export function verdictLabel(r) {
   return r.verdict.eligible ? "ELIGIBLE" : "TIDAK ELIGIBLE";
 }
 
+export const RESULT_HEADER = "total allocation | address | base elig/tidak | qyro elig/tidak";
+
+export function baseElig(r) {
+  if (!r || r.baseError || !r.base) return "?";
+  return Number(r.base.tokens || 0) > 0 ? "ELIG" : "TIDAK";
+}
+
+export function qyroElig(r) {
+  if (!r || r.gameError || !r.game) return "?";
+  if (r.game.allowed === true && Number(r.game.total || 0) > 0) return "ELIG";
+  return "TIDAK";
+}
+
+export function totalAllocation(r) {
+  if (r && r.verdict && typeof r.verdict.total === "number") return Number(r.verdict.total || 0);
+  const g = r && r.game && r.game.allowed === true ? Number(r.game.total || 0) : 0;
+  const b = r && r.base ? Number(r.base.tokens || 0) : 0;
+  return g + b;
+}
+
+export function flatFields(r) {
+  return {
+    total_allocation: totalAllocation(r),
+    base_elig: baseElig(r),
+    qyro_elig: qyroElig(r),
+  };
+}
+
+export function resultRowLine(r) {
+  const f = flatFields(r);
+  return `${f.total_allocation.toLocaleString("en-US")} | ${r.address} | ${f.base_elig} | ${f.qyro_elig}`;
+}
+
 function printHuman(r) {
   const label = verdictLabel(r);
+  console.log(RESULT_HEADER);
+  console.log(resultRowLine(r));
   console.log(`\n═══ QYROLABS · CEK ELIGIBILITY / ALOKASI SEASON 01 ═══`);
   console.log(`EVM address : ${r.address}`);
   console.log(`Vonis       : ${label}${r.verdict.complete ? "" : " (cek belum lengkap)"}`);
@@ -580,12 +618,16 @@ function csvEscape(v) {
 
 function toBatchResult(entry, r) {
   const label = verdictLabel(r);
+  const flat = flatFields(r);
   const error = r.gameError || r.baseError || "";
   // bila salah satu error tapi vonis tetap dihitung, gabungkan
   const combinedError = [r.gameError, r.baseError].filter(Boolean).join(" | ");
   return {
     label: entry.label || "",
     address: entry.address,
+    total_allocation: flat.total_allocation,
+    base_elig: flat.base_elig,
+    qyro_elig: flat.qyro_elig,
     verdict: label,
     xp: r.game ? Number(r.game.xp || 0) : 0,
     game_total: r.game && r.game.allowed ? Number(r.game.total || 0) : 0,
@@ -617,6 +659,7 @@ async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile =
       } catch (e) {
         results[i] = {
           label: entry.label || "", address: entry.address, verdict: "BELUM TAHU",
+          total_allocation: 0, base_elig: "?", qyro_elig: "?",
           xp: 0, game_total: 0, base_tx: 0, base_tokens: 0, total: 0,
           error: String(e?.message || e), game: null, base: null, complete: false,
         };
@@ -629,6 +672,7 @@ async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile =
 
   const invalidResults = invalid.map((inv) => ({
     label: inv.label || "", address: inv.address || inv.raw || "", verdict: "INVALID",
+    total_allocation: 0, base_elig: "?", qyro_elig: "?",
     xp: 0, game_total: 0, base_tx: 0, base_tokens: 0, total: 0,
     error: inv.error || "invalid", raw: inv.raw || "",
   }));
@@ -644,14 +688,15 @@ async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile =
     invalid: invalidResults.length,
     duplicatesSkipped: parsed.duplicates || 0,
     totalAllocationEligible: eligible.reduce((sum, r) => sum + (r.total || 0), 0),
+    totalAllocationAll: results.reduce((sum, r) => sum + (r.total_allocation ?? r.total ?? 0), 0),
   };
 
   // --out
   if (outFile) {
     const ext = path.extname(outFile).toLowerCase();
     if (ext === ".csv") {
-      const header = "label,address,verdict,xp,game_total,base_tx,base_tokens,total,error";
-      const rows = allResults.map((r) => [r.label, r.address, r.verdict, r.xp, r.game_total, r.base_tx, r.base_tokens, r.total, r.error].map(csvEscape).join(","));
+      const header = "total_allocation,address,base_elig,qyro_elig,label,error";
+      const rows = allResults.map((r) => [r.total_allocation ?? r.total ?? 0, r.address, r.base_elig ?? "?", r.qyro_elig ?? "?", r.label, r.error].map(csvEscape).join(","));
       fs.writeFileSync(outFile, header + "\n" + rows.join("\n") + "\n");
     } else {
       // default json
@@ -663,24 +708,21 @@ async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile =
   if (jsonOut) {
     console.log(JSON.stringify({ summary, results: allResults }, null, 2));
   } else {
-    console.log(`\n═══ QYROLABS · CEK BATCH ${results.length} WALLET (concurrency ${conc}) ═══`);
-    // tabel ringkas
-    const rows = allResults.map((r) => ({
-      label: (r.label || "-").slice(0, 18),
-      addr: shortAddress(r.address),
-      verdict: r.verdict,
-      xp: String(r.xp ?? 0),
-      total: String(r.total ?? 0),
-      base: r.verdict === "INVALID" ? "-" : `${r.base_tx} tx/${r.base_tokens} tok`,
-      note: (r.error || "").slice(0, 60),
-    }));
-    const wLabel = Math.max(5, ...rows.map((r) => r.label.length));
-    const wVerdict = Math.max(7, ...rows.map((r) => r.verdict.length));
-    for (const r of rows) {
-      console.log(`${r.label.padEnd(wLabel)}  ${r.addr}  ${r.verdict.padEnd(wVerdict)}  XP ${r.xp.padStart(6)}  Total ${r.total.padStart(6)} $QYRO  Base ${r.base}${r.note ? `  — ${r.note}` : ""}`);
+    console.log(RESULT_HEADER);
+    for (const r of results) {
+      console.log(`${Number(r.total_allocation ?? r.total ?? 0).toLocaleString("en-US")} | ${r.address} | ${r.base_elig ?? "?"} | ${r.qyro_elig ?? "?"}`);
+    }
+    const notes = results.filter((r) => r.error);
+    if (notes.length) {
+      console.log(`\nCatatan error:`);
+      for (const r of notes) console.log(`  ${r.address} — ${r.error}`);
+    }
+    if (invalidResults.length) {
+      console.log(`\nBaris INVALID (tidak masuk tabel):`);
+      for (const r of invalidResults) console.log(`  ${r.address} — ${r.error}`);
     }
     if (parsed.duplicates) console.log(`(duplikat dilewati: ${parsed.duplicates})`);
-    console.log(`\nRINGKASAN: total dicek ${summary.checked} · ELIGIBLE ${summary.eligible} · TIDAK ${summary.notEligible} · BELUM TAHU ${summary.unknown} · INVALID ${summary.invalid} · total alokasi eligible ${summary.totalAllocationEligible.toLocaleString("en-US")} $QYRO`);
+    console.log(`\nRINGKASAN: total dicek ${summary.checked} · ELIGIBLE ${summary.eligible} · TIDAK ${summary.notEligible} · BELUM TAHU ${summary.unknown} · INVALID ${summary.invalid} · total alokasi semua wallet ${summary.totalAllocationAll.toLocaleString("en-US")} $QYRO · total alokasi eligible ${summary.totalAllocationEligible.toLocaleString("en-US")} $QYRO`);
   }
 
   if (summary.unknown > 0 || summary.invalid > 0 || results.some((r) => r.error)) return 2;
@@ -759,7 +801,22 @@ function selftest() {
   console.assert(pj3.entries.length === 1 && pj3.entries[0].label === "tiga", pj3);
   const pw = parseWalletContent(txtSample, "wallets.txt");
   console.assert(pw.entries.length === 2, pw);
-  console.log("SELFTEST OK — seroval codec + logika vonis oe() + parser file (txt/csv/json, dedup, invalid) cocok ✔");
+  // --- logika base_elig / qyro_elig (format Bos) ---
+  const mk = (game, base, gameError = null, baseError = null) => ({ game, base, gameError, baseError, verdict: combineAllocation(game && game.allowed ? game : null, base) });
+  let c1 = mk({ allowed: true, found: true, total: 100, xp: 5000 }, { tokens: 0, transactions: 0 });
+  console.assert(qyroElig(c1) === "ELIG" && baseElig(c1) === "TIDAK" && totalAllocation(c1) === 100, c1);
+  let c2 = mk({ allowed: true, found: false, total: 0, xp: 0 }, { tokens: 50, transactions: 3 });
+  console.assert(qyroElig(c2) === "TIDAK" && baseElig(c2) === "ELIG" && totalAllocation(c2) === 50, c2);
+  let c3 = mk({ allowed: true, found: false, total: 0, xp: 0 }, { tokens: 0, transactions: 0 });
+  console.assert(qyroElig(c3) === "TIDAK" && baseElig(c3) === "TIDAK" && totalAllocation(c3) === 0, c3);
+  let c4 = mk(null, { tokens: 0, transactions: 0 }, "Multiple accounts use this EVM address. Allocation requires review.", null);
+  console.assert(qyroElig(c4) === "?" && baseElig(c4) === "TIDAK", c4);
+  let c5 = mk({ allowed: true, found: true, total: 10, xp: 100 }, null, null, "network down");
+  console.assert(baseElig(c5) === "?" && qyroElig(c5) === "ELIG", c5);
+  let c6 = mk({ allowed: false, found: true, total: 999, xp: 100 }, { tokens: 0, transactions: 0 });
+  console.assert(qyroElig(c6) === "TIDAK" && totalAllocation(c6) === 0, c6);
+  console.assert(RESULT_HEADER === "total allocation | address | base elig/tidak | qyro elig/tidak");
+  console.log("SELFTEST OK — seroval codec + logika vonis oe() + parser file (txt/csv/json, dedup, invalid) + base_elig/qyro_elig cocok ✔");
   return 0;
 }
 
@@ -783,6 +840,9 @@ tanpa token. Mode --account membaca dashboard pakai token sesi dari
 ethereum_address yang tersimpan di profilmu lewat mode address.
 Mode batch (--file/--batch/file posisional .txt/.csv/.json): cek banyak
 wallet dari file, concurrency default 3 (1-10).
+Format hasil utama: total allocation | address | base elig/tidak | qyro elig/tidak
+  base_elig/qyro_elig = ELIG / TIDAK / ? (? = sumber error/unavailable, mis. Multiple accounts).
+  --out CSV kolom: total_allocation,address,base_elig,qyro_elig,label,error
 Exit code single: 0 ELIGIBLE · 1 TIDAK · 2 BELUM TAHU/error.
 Exit code batch: 2 bila ada BELUM TAHU/INVALID/error · 0 bila >=1 ELIGIBLE · 1 bila semua TIDAK.`);
 }
@@ -902,7 +962,7 @@ Isi alamat EVM di profil QyroLabs, atau cek langsung: node eligibility.js 0xAlam
   if (jsonOut) {
     console.log(
       JSON.stringify(
-        { ...result, verdictLabel: label, vaultProgressXp: VAULT_PROGRESS_XP },
+        { ...result, ...flatFields(result), total_allocation: totalAllocation(result), verdictLabel: label, vaultProgressXp: VAULT_PROGRESS_XP },
         null,
         2,
       ),

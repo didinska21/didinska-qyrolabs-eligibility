@@ -40,15 +40,36 @@ Exit code: `0` = ELIGIBLE · `1` = TIDAK ELIGIBLE · `2` = BELUM TAHU /
 cek belum lengkap / error (mis. alamat dipakai banyak akun →
 *"Multiple accounts use this EVM address. Allocation requires review."*).
 
-Contoh output (alamat acak baru, bukan akun siapa-siapa):
+## Format hasil (format baru v1.2.0)
+
+Hasil utama selalu 4 kolom ini, urutan persis ini, tanpa kolom lain
+di tabel utama:
 
 ```
+total allocation | address | base elig/tidak | qyro elig/tidak
+```
+
+Definisi per kolom:
+
+- **total allocation** — `(game.allowed ? game.total : 0) + base.tokens`,
+  angka $QYRO. Di tabel manusia pakai pemisah ribuan; di CSV mentah tanpa pemisah.
+- **address** — alamat EVM lengkap `0x...` (bukan singkatan).
+- **base elig/tidak** — `ELIG` bila `base.tokens > 0`; `TIDAK` bila Base
+  berhasil dicek dan `tokens == 0`; `?` bila Base error/unavailable.
+- **qyro elig/tidak** — `ELIG` bila game ada, `allowed === true`, dan
+  `game.total > 0`; `TIDAK` bila game berhasil dicek dan hasilnya 0
+  (total 0 / tidak found / `allowed=false`); `?` bila game error —
+  termasuk *"Multiple accounts use this EVM address"* — jangan dipaksa
+  jadi TIDAK, catatan errornya tampil di bawah tabel / kolom `error` ekspor.
+
+Contoh output single (alamat acak baru, bukan akun siapa-siapa):
+
+```
+total allocation | address | base elig/tidak | qyro elig/tidak
+0 | 0x06beddc65980f4199848df22d7f08c128116bec4 | TIDAK | TIDAK
+
 ═══ QYROLABS · CEK ELIGIBILITY / ALOKASI SEASON 01 ═══
-EVM address : 0xac04…
-Vonis       : TIDAK ELIGIBLE
-Total       : 0 $QYRO
-  • QyroLabs Season 01 : tidak ditemukan di snapshot (0 $QYRO) · XP 0 · rank Initiate …
-  • Base active-user   : 0 $QYRO · 0 tx di Base …
+... detail per sumber (XP, rank, tx Base) tetap ada di bawah baris ini ...
 ```
 
 ## Multi wallet dari file
@@ -100,12 +121,32 @@ node eligibility.js --file wallets.txt --out hasil.csv        # simpan hasil len
 node eligibility.js --file wallets.txt --concurrency 5        # paralel 5 (maks 10)
 ```
 
-`--out` CSV kolomnya: `label,address,verdict,xp,game_total,base_tx,base_tokens,total,error`.
+`--out` CSV kolomnya (format baru v1.2.0, menggantikan format lama):
+`total_allocation,address,base_elig,qyro_elig,label,error` —
+`base_elig`/`qyro_elig` isinya `ELIG` / `TIDAK` / `?`.
+`--out` JSON & `--json` stdout: setiap result sekarang punya field datar
+`total_allocation`, `base_elig`, `qyro_elig` (field lama lainnya tetap
+dipertahankan).
 
-Output batch = tabel ringkas per alamat (label, alamat singkat, vonis,
-XP, total $QYRO, Base tx/tokens, catatan error) + **RINGKASAN** di
-akhir: total dicek, ELIGIBLE berapa, TIDAK berapa, BELUM TAHU berapa,
-INVALID berapa, dan jumlah alokasi dari yang eligible.
+Contoh output batch:
+
+```
+total allocation | address | base elig/tidak | qyro elig/tidak
+0 | 0x06beddc65980f4199848df22d7f08c128116bec4 | TIDAK | TIDAK
+0 | 0x000000000000000000000000000000000000dEaD | TIDAK | ?
+
+Catatan error:
+  0x000000000000000000000000000000000000dEaD — Multiple accounts use this EVM address. Allocation requires review.
+
+RINGKASAN: total dicek 2 · ELIGIBLE 0 · TIDAK 1 · BELUM TAHU 1 · INVALID 1 · ...
+```
+
+Output batch = tabel utama 4 kolom di atas saja (satu baris per wallet,
+alamat lengkap, label tidak ditampilkan di tabel utama — label tetap
+masuk file ekspor & JSON) + catatan error/INVALID di bawah tabel +
+**RINGKASAN** di akhir: total dicek, ELIGIBLE berapa, TIDAK berapa,
+BELUM TAHU berapa, INVALID berapa, total alokasi semua wallet, dan
+jumlah alokasi dari yang eligible.
 
 Exit code batch (beda dari mode single):
 

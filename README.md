@@ -119,7 +119,46 @@ node eligibility.js --file wallets.txt --json                 # output JSON {sum
 node eligibility.js --file wallets.txt --out hasil.json       # simpan hasil lengkap (JSON)
 node eligibility.js --file wallets.txt --out hasil.csv        # simpan hasil lengkap (CSV)
 node eligibility.js --file wallets.txt --concurrency 5        # paralel 5 (maks 10)
+node eligibility.js --file wallets.txt --no-progress          # tanpa baris progress live
+node eligibility.js --file wallets.txt --timeout 20           # timeout per percobaan (detik)
 ```
+
+### Progress live (baru v1.3.0)
+
+Dulu mode batch diam total sampai semua wallet selesai — kelihatan
+seperti *stuck*, padahal satu panggilan bisa lama (2 serverFn per
+wallet, retry + timeout). Sekarang:
+
+- Begitu file selesai dibaca, langsung keluar `Mengecek N wallet...`
+  (N = alamat unik valid yang akan dicek; duplikat/invalid disebut
+  juga di baris itu bila ada).
+- **Setiap wallet yang selesai langsung mencetak satu baris** yang
+  menggulir ke bawah (bukan spinner yang ditimpa):
+
+  ```
+  [1/120] 0xAlamat... — TIDAK · 0 $QYRO
+  [2/120] 0xAlamat... — ELIG · 1,250 $QYRO
+  ```
+
+  Nomor `[selesai/total]` selalu naik 1..N; urutan baris = urutan
+  selesai (concurrency tetap jalan). Sesudah semua selesai, tabel
+  final 4 kolom tetap dicetak **dalam urutan file** + ringkasan.
+- **Heartbeat anti-stuck:** bila tidak ada wallet yang selesai selama
+  ≥10 detik padahal batch masih jalan, keluar baris
+  `... masih jalan: X/N selesai, Y sedang dicek`. Timer dimatikan
+  begitu batch selesai, proses keluar normal (tidak menggantung).
+- Mode `--json`: semua progress & heartbeat pergi ke **stderr**,
+  stdout tetap JSON bersih yang bisa di-parse.
+- `--no-progress` mematikan baris progress + heartbeat.
+
+Soal kecepatan: khusus mode batch, timeout per percobaan diturunkan
+jadi **15 detik × 2 percobaan** per sumber (mode single tetap
+30 detik × 3). Alasannya jujur: serverFn publik ini terbukti menjawab
+dalam hitungan detik pada uji-uji sebelumnya, jadi 30 dtk × 3 retry
+× 2 sumber hanya bikin satu wallet busuk mendiamkan layar
+bermenit-menit. Bisa diatur dengan `--timeout <detik>`. Vonis tidak
+berubah gara-gara ini: wallet yang timeout tetap **BELUM TAHU**,
+bukan TIDAK.
 
 `--out` CSV kolomnya (format baru v1.2.0, menggantikan format lama):
 `total_allocation,address,base_elig,qyro_elig,label,error` —
@@ -131,6 +170,10 @@ dipertahankan).
 Contoh output batch:
 
 ```
+Mengecek 2 wallet... (1 baris invalid)
+[1/2] 0x06beddc65980f4199848df22d7f08c128116bec4 — TIDAK · 0 $QYRO
+[2/2] 0x000000000000000000000000000000000000dEaD — BELUM TAHU · 0 $QYRO
+
 total allocation | address | base elig/tidak | qyro elig/tidak
 0 | 0x06beddc65980f4199848df22d7f08c128116bec4 | TIDAK | TIDAK
 0 | 0x000000000000000000000000000000000000dEaD | TIDAK | ?
@@ -141,7 +184,7 @@ Catatan error:
 RINGKASAN: total dicek 2 · ELIGIBLE 0 · TIDAK 1 · BELUM TAHU 1 · INVALID 1 · ...
 ```
 
-Output batch = tabel utama 4 kolom di atas saja (satu baris per wallet,
+Output batch = baris-baris progress `[i/N]` dulu (di atas), lalu tabel utama 4 kolom saja (satu baris per wallet,
 alamat lengkap, label tidak ditampilkan di tabel utama — label tetap
 masuk file ekspor & JSON) + catatan error/INVALID di bawah tabel +
 **RINGKASAN** di akhir: total dicek, ELIGIBLE berapa, TIDAK berapa,

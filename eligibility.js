@@ -45,7 +45,7 @@
  *   node eligibility.js --address 0xAlamatEVM [--json]
  *   node eligibility.js --account [--json]     # dari token di .env
  *   node eligibility.js --receipt <receiptId>  # cek registrasi (read-only)
- *   node eligibility.js --file wallets.txt [--json] [--out hasil.json|hasil.csv] [--concurrency 3]
+ *   node eligibility.js --file wallets.txt [--json] [--out hasil.json|hasil.csv] [--concurrency 3] [--no-progress] [--timeout 15]
  *   node eligibility.js --batch wallets.txt    # alias --file
  *   node eligibility.js wallets.txt            # posisional .txt/.csv/.json = file batch
  *   node eligibility.js --selftest             # codec seroval + parser file offline
@@ -181,20 +181,26 @@ function persistEnv(envFile, access, refresh) {
 }
 
 // ------------------------------------------------------------ HTTP + client
-async function request(url, { method = "GET", body = null, headers = {} } = {}) {
+// Default single mode: timeout 30 dtk x 3 percobaan (perilaku lama).
+// Mode batch menimpa jadi 15 dtk x 2 percobaan (lihat runBatch/main):
+// serverFn publik ini terbukti menjawab dalam hitungan detik, jadi
+// 30x3x2 sumber = diam ber menit-menit hanya untuk satu wallet busuk.
+// Vonis tidak berubah: yang timeout tetap BELUM TAHU, bukan TIDAK.
+async function request(url, { method = "GET", body = null, headers = {}, timeoutMs = 30000, tries = 3 } = {}) {
   let last;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const maxTries = Math.max(1, Math.floor(tries) || 1);
+  for (let attempt = 0; attempt < maxTries; attempt++) {
     try {
       const res = await fetch(url, {
         method,
         body,
         headers: { "User-Agent": UA, ...headers },
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(Math.max(1000, timeoutMs)),
       });
       return { status: res.status, text: await res.text() };
     } catch (e) {
       last = e;
-      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      if (attempt + 1 < maxTries) await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
     }
   }
   throw last;
@@ -230,7 +236,7 @@ class Qyro {
   }
 
   /** Panggil serverFn. useAuth=true hanya untuk fungsi lama ber-middleware auth. */
-  async call(hash, data, { method = "POST", useAuth = false, retry = true } = {}) {
+  async call(hash, data, { method = "POST", useAuth = false, retry = true, timeoutMs, tries } = {}) {
     const headers = {
       "x-tsr-serverFn": "true",
       Origin: BASE,
@@ -250,7 +256,7 @@ class Qyro {
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(serEncode({ data: data ?? {} }));
     }
-    const { status, text } = await request(url, { method, body, headers });
+    const { status, text } = await request(url, { method, body, headers, timeoutMs: timeoutMs ?? 30000, tries: tries ?? 3 });
     let out;
     try {
       out = serDecode(JSON.parse(text));
@@ -267,7 +273,7 @@ class Qyro {
       String(out.error.__error__ || "").includes("Unauthorized") &&
       (await this.refreshSession())
     ) {
-      return this.call(hash, data, { method, useAuth, retry: false });
+      return this.call(hash, data, { method, useAuth, retry: false, timeoutMs, tries });
     }
     if (out && typeof out === "object" && "result" in out) {
       const err = out.error;
@@ -311,11 +317,11 @@ export function xpTier(xp) {
 
 const isEvmAddress = (s) => typeof s === "string" && /^0x[0-9a-fA-F]{40}$/.test(s.trim());
 
-export async function checkAddress(q, address) {
+export async function checkAddress(q, address, callOpts = {}) {
   // Sama seperti J() di bundle: dua panggilan paralel, allSettled.
   const [g, b] = await Promise.allSettled([
-    q.call(FN.game, { address }),
-    q.call(FN.base, { address }),
+    q.call(FN.game, { address }, callOpts),
+    q.call(FN.base, { address }, callOpts),
   ]);
   const gameRaw = g.status === "fulfilled" ? g.value : null;
   const baseRaw = b.status === "fulfilled" ? b.value : null;
@@ -377,6 +383,21 @@ export function flatFields(r) {
 export function resultRowLine(r) {
   const f = flatFields(r);
   return `${f.total_allocation.toLocaleString("en-US")} | ${r.address} | ${f.base_elig} | ${f.qyro_elig}`;
+}
+
+// ------------------------------------------------------------ progress batch
+// Baris progress yang menggulir ke bawah, satu per wallet SELESAI.
+// label pendek: ELIGIBLE -> ELIG, TIDAK ELIGIBLE -> TIDAK, selain itu BELUM TAHU.
+export function progressVerdictShort(verdictLabelText) {
+  if (verdictLabelText === "ELIGIBLE") return "ELIG";
+  if (verdictLabelText === "TIDAK ELIGIBLE") return "TIDAK";
+  return "BELUM TAHU";
+}
+
+export function formatProgressLine(done, total, address, verdictLabelText, totalAlloc) {
+  const short = progressVerdictShort(verdictLabelText);
+  const alloc = Number(totalAlloc || 0).toLocaleString("en-US");
+  return `[${done}/${total}] ${address} — ${short} · ${alloc} $QYRO`;
 }
 
 function printHuman(r) {
@@ -641,20 +662,52 @@ function toBatchResult(entry, r) {
   };
 }
 
-async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile = null } = {}) {
+async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile = null, showProgress = true, timeoutSec = 15 } = {}) {
   const { entries, invalid } = parsed;
   const conc = Math.min(10, Math.max(1, Math.floor(concurrency) || 3));
   const results = new Array(entries.length);
   let nextIdx = 0;
+  const total = entries.length;
   const logHuman = (...a) => (jsonOut ? console.error(...a) : console.log(...a));
+  // Progress live: manusia -> stdout, --json -> stderr (stdout tetap JSON bersih).
+  const logProgress = (...a) => (jsonOut ? console.error(...a) : console.log(...a));
+
+  const timeoutMs = Math.max(1, Math.floor(timeoutSec) || 15) * 1000;
+  const callOpts = { timeoutMs, tries: 2 };
+
+  if (showProgress) {
+    let opener = `Mengecek ${total} wallet...`;
+    const extras = [];
+    if (parsed.duplicates) extras.push(`${parsed.duplicates} duplikat dilewati`);
+    if (invalid.length) extras.push(`${invalid.length} baris invalid`);
+    if (extras.length) opener += ` (${extras.join(", ")})`;
+    logProgress(opener);
+  }
+
+  let completed = 0;
+  let inFlight = 0;
+  let lastProgressAt = Date.now();
+  let heartbeat = null;
+  if (showProgress && total > 0) {
+    heartbeat = setInterval(() => {
+      if (completed >= total) return;
+      if (Date.now() - lastProgressAt >= 10000) {
+        logProgress(`... masih jalan: ${completed}/${total} selesai, ${inFlight} sedang dicek`);
+        // jangan spam: anggap heartbeat ini kabar terakhir, tunggu 10 dtk lagi
+        lastProgressAt = Date.now();
+      }
+    }, 10000);
+    if (typeof heartbeat.unref === "function") heartbeat.unref();
+  }
 
   async function worker() {
     while (true) {
       const i = nextIdx++;
       if (i >= entries.length) break;
       const entry = entries[i];
+      inFlight++;
       try {
-        const r = await checkAddress(q, entry.address);
+        const r = await checkAddress(q, entry.address, callOpts);
         results[i] = toBatchResult(entry, r);
       } catch (e) {
         results[i] = {
@@ -663,12 +716,24 @@ async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile =
           xp: 0, game_total: 0, base_tx: 0, base_tokens: 0, total: 0,
           error: String(e?.message || e), game: null, base: null, complete: false,
         };
+      } finally {
+        inFlight--;
+      }
+      completed++;
+      lastProgressAt = Date.now();
+      if (showProgress) {
+        const br = results[i];
+        logProgress(formatProgressLine(completed, total, entry.address, br.verdict, br.total_allocation ?? br.total ?? 0));
       }
       // jeda kecil wajar antar cek per worker
       if (nextIdx < entries.length) await new Promise((r) => setTimeout(r, 150));
     }
   }
-  await Promise.all(Array.from({ length: Math.min(conc, entries.length || 1) }, () => worker()));
+  try {
+    await Promise.all(Array.from({ length: Math.min(conc, entries.length || 1) }, () => worker()));
+  } finally {
+    if (heartbeat) clearInterval(heartbeat);
+  }
 
   const invalidResults = invalid.map((inv) => ({
     label: inv.label || "", address: inv.address || inv.raw || "", verdict: "INVALID",
@@ -708,6 +773,7 @@ async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile =
   if (jsonOut) {
     console.log(JSON.stringify({ summary, results: allResults }, null, 2));
   } else {
+    if (showProgress) console.log("");
     console.log(RESULT_HEADER);
     for (const r of results) {
       console.log(`${Number(r.total_allocation ?? r.total ?? 0).toLocaleString("en-US")} | ${r.address} | ${r.base_elig ?? "?"} | ${r.qyro_elig ?? "?"}`);
@@ -816,7 +882,12 @@ function selftest() {
   let c6 = mk({ allowed: false, found: true, total: 999, xp: 100 }, { tokens: 0, transactions: 0 });
   console.assert(qyroElig(c6) === "TIDAK" && totalAllocation(c6) === 0, c6);
   console.assert(RESULT_HEADER === "total allocation | address | base elig/tidak | qyro elig/tidak");
-  console.log("SELFTEST OK — seroval codec + logika vonis oe() + parser file (txt/csv/json, dedup, invalid) + base_elig/qyro_elig cocok ✔");
+  // --- formatter baris progress batch (offline) ---
+  console.assert(formatProgressLine(3, 120, A1, "ELIGIBLE", 1250) === `[3/120] ${A1} — ELIG · 1,250 $QYRO`, formatProgressLine(3, 120, A1, "ELIGIBLE", 1250));
+  console.assert(formatProgressLine(1, 6, A2, "TIDAK ELIGIBLE", 0) === `[1/6] ${A2} — TIDAK · 0 $QYRO`);
+  console.assert(formatProgressLine(2, 6, A2, "BELUM TAHU", 0) === `[2/6] ${A2} — BELUM TAHU · 0 $QYRO`);
+  console.assert(progressVerdictShort("ELIGIBLE") === "ELIG" && progressVerdictShort("apapun") === "BELUM TAHU");
+  console.log("SELFTEST OK — seroval codec + logika vonis oe() + parser file (txt/csv/json, dedup, invalid) + base_elig/qyro_elig + progress cocok ✔");
   return 0;
 }
 
@@ -829,7 +900,7 @@ Pakai:
   node eligibility.js --address 0xAlamatEVM [--json]
   node eligibility.js --account [--json]
   node eligibility.js --receipt <receiptId> [--json]
-  node eligibility.js --file wallets.txt [--json] [--out hasil.json|hasil.csv] [--concurrency 3]
+  node eligibility.js --file wallets.txt [--json] [--out hasil.json|hasil.csv] [--concurrency 3] [--no-progress] [--timeout 15]
   node eligibility.js --batch wallets.txt [--json] [--out hasil.csv]
   node eligibility.js wallets.txt [--json]
   node eligibility.js --selftest
@@ -840,6 +911,12 @@ tanpa token. Mode --account membaca dashboard pakai token sesi dari
 ethereum_address yang tersimpan di profilmu lewat mode address.
 Mode batch (--file/--batch/file posisional .txt/.csv/.json): cek banyak
 wallet dari file, concurrency default 3 (1-10).
+Progress batch LIVE: baris "Mengecek N wallet..." lalu satu baris
+[i/N] per wallet selesai (menggulir ke bawah), heartbeat bila diam
+>=10 detik, lalu tabel final urutan file. --json: progress ke stderr.
+--no-progress mematikan progress+heartbeat. --timeout <detik> =
+timeout per percobaan khusus batch (default 15 dtk, 2 percobaan;
+single tetap 30 dtk x 3). Timeout -> BELUM TAHU, bukan TIDAK.
 Format hasil utama: total allocation | address | base elig/tidak | qyro elig/tidak
   base_elig/qyro_elig = ELIG / TIDAK / ? (? = sumber error/unavailable, mis. Multiple accounts).
   --out CSV kolom: total_allocation,address,base_elig,qyro_elig,label,error
@@ -896,11 +973,15 @@ async function main() {
     const ci = args.indexOf("--concurrency");
     let concurrency = 3;
     if (ci >= 0) concurrency = Math.min(10, Math.max(1, parseInt(args[ci + 1], 10) || 3));
+    const showProgress = !args.includes("--no-progress");
+    const ti = args.indexOf("--timeout");
+    let timeoutSec = 15;
+    if (ti >= 0) timeoutSec = Math.min(120, Math.max(1, parseInt(args[ti + 1], 10) || 15));
     if (!parsed.entries.length && !parsed.invalid.length) {
       console.error(`File ${batchFile} kosong / tidak ada entri.`);
       return 2;
     }
-    return runBatch(q, parsed, { concurrency, jsonOut, outFile });
+    return runBatch(q, parsed, { concurrency, jsonOut, outFile, showProgress, timeoutSec });
   }
 
   // Tentukan alamat target

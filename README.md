@@ -121,6 +121,7 @@ node eligibility.js --file wallets.txt --out hasil.csv        # simpan hasil len
 node eligibility.js --file wallets.txt --concurrency 5        # paralel 5 (maks 10)
 node eligibility.js --file wallets.txt --no-progress          # tanpa baris progress live
 node eligibility.js --file wallets.txt --timeout 20           # timeout per percobaan (detik)
+node eligibility.js --file wallets.txt --no-sort              # hasil urutan file asli (default: urut alokasi)
 ```
 
 ### Progress live (baru v1.3.0)
@@ -142,7 +143,8 @@ wallet, retry + timeout). Sekarang:
 
   Nomor `[selesai/total]` selalu naik 1..N; urutan baris = urutan
   selesai (concurrency tetap jalan). Sesudah semua selesai, tabel
-  final 4 kolom tetap dicetak **dalam urutan file** + ringkasan.
+  final 4 kolom dicetak **terurut alokasi terbanyak dulu** (lihat
+  bagian Urutan hasil di bawah) + ringkasan.
 - **Heartbeat anti-stuck:** bila tidak ada wallet yang selesai selama
   ≥10 detik padahal batch masih jalan, keluar baris
   `... masih jalan: X/N selesai, Y sedang dicek`. Timer dimatikan
@@ -167,21 +169,41 @@ bukan TIDAK.
 `total_allocation`, `base_elig`, `qyro_elig` (field lama lainnya tetap
 dipertahankan).
 
-Contoh output batch:
+### Urutan hasil (baru v1.4.0)
+
+**Hasil akhir selalu diurutkan dari total allocation terbanyak ke
+paling sedikit** — di tabel final, di `--out` CSV/JSON, dan di
+`results[]` pada `--json`. Jadi yang paling besar selalu di atas,
+tanpa perlu sortir manual. Bila totalnya sama, urutan file asli yang
+dipertahankan (stable — alamatnya tidak diacak).
+
+Yang **tidak** ikut diurutkan: baris progress `[i/N]` — itu urutan
+selesai cek (siapa cepat, dia tampil dulu), memang begitu gunanya
+sebagai penanda jalan. Yang diurutkan hanya hasil akhirnya.
+
+Mau hasil persis urutan file sumber (misalnya untuk mencocokkan
+baris per baris dengan `wallets.txt`)? Pakai `--no-sort`.
+
+Contoh output batch (file sumbernya sengaja tidak urut — alamat nol
+yang 74 $QYRO ada di baris ke-2 file, tapi naik ke baris pertama tabel):
 
 ```
-Mengecek 2 wallet... (1 baris invalid)
-[1/2] 0x06beddc65980f4199848df22d7f08c128116bec4 — TIDAK · 0 $QYRO
-[2/2] 0x000000000000000000000000000000000000dEaD — BELUM TAHU · 0 $QYRO
+Mengecek 4 wallet...
+[1/4] 0x0000000000000000000000000000000000000000 — ELIG · 74 $QYRO
+[2/4] 0x0357ccac4fe4633d95eddf2de1415f5d4f3c20fc — TIDAK · 0 $QYRO
+[3/4] 0x000000000000000000000000000000000000dEaD — BELUM TAHU · 0 $QYRO
+[4/4] 0xbd94e713cce4ef894dcc436ca996b46438ccecc4 — TIDAK · 0 $QYRO
 
 total allocation | address | base elig/tidak | qyro elig/tidak
-0 | 0x06beddc65980f4199848df22d7f08c128116bec4 | TIDAK | TIDAK
+74 | 0x0000000000000000000000000000000000000000 | TIDAK | ELIG
+0 | 0xbd94e713cce4ef894dcc436ca996b46438ccecc4 | TIDAK | TIDAK
 0 | 0x000000000000000000000000000000000000dEaD | TIDAK | ?
+0 | 0x0357ccac4fe4633d95eddf2de1415f5d4f3c20fc | TIDAK | TIDAK
 
 Catatan error:
   0x000000000000000000000000000000000000dEaD — Multiple accounts use this EVM address. Allocation requires review.
 
-RINGKASAN: total dicek 2 · ELIGIBLE 0 · TIDAK 1 · BELUM TAHU 1 · INVALID 1 · ...
+RINGKASAN: total dicek 4 · ELIGIBLE 1 · TIDAK 2 · BELUM TAHU 1 · INVALID 0 · total alokasi semua wallet 74 $QYRO · total alokasi eligible 74 $QYRO
 ```
 
 Output batch = baris-baris progress `[i/N]` dulu (di atas), lalu tabel utama 4 kolom saja (satu baris per wallet,

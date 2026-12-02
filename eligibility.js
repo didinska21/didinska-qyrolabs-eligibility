@@ -45,7 +45,7 @@
  *   node eligibility.js --address 0xAlamatEVM [--json]
  *   node eligibility.js --account [--json]     # dari token di .env
  *   node eligibility.js --receipt <receiptId>  # cek registrasi (read-only)
- *   node eligibility.js --file wallets.txt [--json] [--out hasil.json|hasil.csv] [--concurrency 3] [--no-progress] [--timeout 15]
+ *   node eligibility.js --file wallets.txt [--json] [--out hasil.json|hasil.csv] [--concurrency 3] [--no-progress] [--timeout 15] [--no-sort]
  *   node eligibility.js --batch wallets.txt    # alias --file
  *   node eligibility.js wallets.txt            # posisional .txt/.csv/.json = file batch
  *   node eligibility.js --selftest             # codec seroval + parser file offline
@@ -662,7 +662,22 @@ function toBatchResult(entry, r) {
   };
 }
 
-async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile = null, showProgress = true, timeoutSec = 15 } = {}) {
+// Urutan HASIL AKHIR batch: total allocation terbanyak -> paling sedikit.
+// Stable: total yang sama mempertahankan urutan file asli (pakai indeks asal
+// sebagai tie-breaker, jangan diacak). Baris progress [i/N] TIDAK ikut diurutkan.
+export function sortByAllocationDesc(list) {
+  return list
+    .map((r, idx) => ({ r, idx }))
+    .sort((a, b) => {
+      const ta = Number(a.r.total_allocation ?? a.r.total ?? 0);
+      const tb = Number(b.r.total_allocation ?? b.r.total ?? 0);
+      if (tb !== ta) return tb - ta;
+      return a.idx - b.idx;
+    })
+    .map(({ r }) => r);
+}
+
+async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile = null, showProgress = true, timeoutSec = 15, sortDesc = true } = {}) {
   const { entries, invalid } = parsed;
   const conc = Math.min(10, Math.max(1, Math.floor(concurrency) || 3));
   const results = new Array(entries.length);
@@ -741,7 +756,10 @@ async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile =
     xp: 0, game_total: 0, base_tx: 0, base_tokens: 0, total: 0,
     error: inv.error || "invalid", raw: inv.raw || "",
   }));
-  const allResults = [...results, ...invalidResults];
+  // Hasil akhir (tabel + ekspor) diurutkan descending by total allocation;
+  // baris INVALID tetap di ekor (tidak ada alamat/alokasi). --no-sort = urutan file.
+  const orderedResults = sortDesc ? sortByAllocationDesc(results) : [...results];
+  const allResults = [...orderedResults, ...invalidResults];
 
   const eligible = results.filter((r) => r.verdict === "ELIGIBLE");
   const summary = {
@@ -775,10 +793,10 @@ async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile =
   } else {
     if (showProgress) console.log("");
     console.log(RESULT_HEADER);
-    for (const r of results) {
+    for (const r of orderedResults) {
       console.log(`${Number(r.total_allocation ?? r.total ?? 0).toLocaleString("en-US")} | ${r.address} | ${r.base_elig ?? "?"} | ${r.qyro_elig ?? "?"}`);
     }
-    const notes = results.filter((r) => r.error);
+    const notes = orderedResults.filter((r) => r.error);
     if (notes.length) {
       console.log(`\nCatatan error:`);
       for (const r of notes) console.log(`  ${r.address} — ${r.error}`);
@@ -887,7 +905,18 @@ function selftest() {
   console.assert(formatProgressLine(1, 6, A2, "TIDAK ELIGIBLE", 0) === `[1/6] ${A2} — TIDAK · 0 $QYRO`);
   console.assert(formatProgressLine(2, 6, A2, "BELUM TAHU", 0) === `[2/6] ${A2} — BELUM TAHU · 0 $QYRO`);
   console.assert(progressVerdictShort("ELIGIBLE") === "ELIG" && progressVerdictShort("apapun") === "BELUM TAHU");
-  console.log("SELFTEST OK — seroval codec + logika vonis oe() + parser file (txt/csv/json, dedup, invalid) + base_elig/qyro_elig + progress cocok ✔");
+  // --- urutan hasil: descending by total allocation, stable untuk tie ---
+  const unsorted = [
+    { address: "a0", total_allocation: 0 },
+    { address: "a1", total_allocation: 1250 },
+    { address: "a2", total_allocation: 74 },
+    { address: "a3", total_allocation: 1250 },
+  ];
+  const sorted = sortByAllocationDesc(unsorted);
+  console.assert(sorted.map((r) => r.total_allocation).join(",") === "1250,1250,74,0", sorted);
+  console.assert(sorted[0].address === "a1" && sorted[1].address === "a3", sorted); // tie: urutan file asli dulu
+  console.assert(unsorted[0].address === "a0", unsorted); // input tidak dimutasi urutannya
+  console.log("SELFTEST OK — seroval codec + logika vonis oe() + parser file (txt/csv/json, dedup, invalid) + base_elig/qyro_elig + progress + sortir descending (stable) cocok ✔");
   return 0;
 }
 
@@ -900,7 +929,7 @@ Pakai:
   node eligibility.js --address 0xAlamatEVM [--json]
   node eligibility.js --account [--json]
   node eligibility.js --receipt <receiptId> [--json]
-  node eligibility.js --file wallets.txt [--json] [--out hasil.json|hasil.csv] [--concurrency 3] [--no-progress] [--timeout 15]
+  node eligibility.js --file wallets.txt [--json] [--out hasil.json|hasil.csv] [--concurrency 3] [--no-progress] [--timeout 15] [--no-sort]
   node eligibility.js --batch wallets.txt [--json] [--out hasil.csv]
   node eligibility.js wallets.txt [--json]
   node eligibility.js --selftest
@@ -913,7 +942,11 @@ Mode batch (--file/--batch/file posisional .txt/.csv/.json): cek banyak
 wallet dari file, concurrency default 3 (1-10).
 Progress batch LIVE: baris "Mengecek N wallet..." lalu satu baris
 [i/N] per wallet selesai (menggulir ke bawah), heartbeat bila diam
->=10 detik, lalu tabel final urutan file. --json: progress ke stderr.
+>=10 detik, lalu tabel final. --json: progress ke stderr.
+HASIL AKHIR batch (tabel + --out + results JSON) terurut dari total
+allocation TERBANYAK ke paling sedikit (tie = urutan file asli);
+baris progress [i/N] tetap urutan selesai, tidak diurutkan.
+--no-sort mengembalikan tabel + ekspor ke urutan file asli.
 --no-progress mematikan progress+heartbeat. --timeout <detik> =
 timeout per percobaan khusus batch (default 15 dtk, 2 percobaan;
 single tetap 30 dtk x 3). Timeout -> BELUM TAHU, bukan TIDAK.
@@ -981,7 +1014,8 @@ async function main() {
       console.error(`File ${batchFile} kosong / tidak ada entri.`);
       return 2;
     }
-    return runBatch(q, parsed, { concurrency, jsonOut, outFile, showProgress, timeoutSec });
+    const sortDesc = !args.includes("--no-sort");
+    return runBatch(q, parsed, { concurrency, jsonOut, outFile, showProgress, timeoutSec, sortDesc });
   }
 
   // Tentukan alamat target

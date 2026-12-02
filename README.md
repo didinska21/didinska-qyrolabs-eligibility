@@ -36,6 +36,11 @@ node eligibility.js --receipt <receiptId>      # cek status registrasi airdrop
 node eligibility.js --file wallets.txt         # cek BANYAK wallet dari file
 ```
 
+Setiap cek (batch maupun single) **otomatis menyimpan `hasil.txt`** di
+folder tempat perintah dijalankan — isinya cuma tabel 4 kolom di bawah,
+siap dibuka/dibagikan. Detail lengkapnya di bagian
+[File hasil](#file-hasil-otomatis-hasilttxt-baru-v150).
+
 Exit code: `0` = ELIGIBLE · `1` = TIDAK ELIGIBLE · `2` = BELUM TAHU /
 cek belum lengkap / error (mis. alamat dipakai banyak akun →
 *"Multiple accounts use this EVM address. Allocation requires review."*).
@@ -115,9 +120,11 @@ Perintah batch:
 node eligibility.js --file wallets.txt
 node eligibility.js --batch wallets.txt                       # alias --file
 node eligibility.js wallets.txt                               # nama file posisional juga bisa
-node eligibility.js --file wallets.txt --json                 # output JSON {summary, results}
-node eligibility.js --file wallets.txt --out hasil.json       # simpan hasil lengkap (JSON)
-node eligibility.js --file wallets.txt --out hasil.csv        # simpan hasil lengkap (CSV)
+node eligibility.js --file wallets.txt --json                 # output JSON {summary, results} (hasil.txt tetap tersimpan)
+node eligibility.js --file wallets.txt --out custom.txt       # simpan ke custom.txt (menggantikan hasil.txt)
+node eligibility.js --file wallets.txt --out hasil.json       # simpan hasil lengkap (JSON, menggantikan hasil.txt)
+node eligibility.js --file wallets.txt --out hasil.csv        # simpan hasil lengkap (CSV, menggantikan hasil.txt)
+node eligibility.js --file wallets.txt --no-out               # TANPA menyimpan file apa pun
 node eligibility.js --file wallets.txt --concurrency 5        # paralel 5 (maks 10)
 node eligibility.js --file wallets.txt --no-progress          # tanpa baris progress live
 node eligibility.js --file wallets.txt --timeout 20           # timeout per percobaan (detik)
@@ -204,6 +211,7 @@ Catatan error:
   0x000000000000000000000000000000000000dEaD — Multiple accounts use this EVM address. Allocation requires review.
 
 RINGKASAN: total dicek 4 · ELIGIBLE 1 · TIDAK 2 · BELUM TAHU 1 · INVALID 0 · total alokasi semua wallet 74 $QYRO · total alokasi eligible 74 $QYRO
+Hasil tersimpan: /folder/tempat/kamu/jalanin/hasil.txt
 ```
 
 Output batch = baris-baris progress `[i/N]` dulu (di atas), lalu tabel utama 4 kolom saja (satu baris per wallet,
@@ -215,9 +223,57 @@ jumlah alokasi dari yang eligible.
 
 Exit code batch (beda dari mode single):
 
-- `2` — ada BELUM TAHU / INVALID / error di batch itu.
+- `2` — ada BELUM TAHU / INVALID / error di batch itu, atau gagal menulis file hasil.
 - `0` — bersih dan minimal 1 wallet ELIGIBLE.
 - `1` — semua wallet TIDAK ELIGIBLE.
+
+## File hasil otomatis: `hasil.txt` (baru v1.5.0)
+
+Perintah utama sekarang cukup satu ini:
+
+```bash
+node eligibility.js --file wallets.txt
+```
+
+Layar menampilkan progress + tabel final + ringkasan, **dan** hasilnya
+otomatis tersimpan sebagai file bernama persis **`hasil.txt`** di
+current working directory (folder tempat kamu menjalankan perintah —
+di VPS biasanya folder repo ini). Sesudah ringkasan keluar baris
+penutup `Hasil tersimpan: <path absolut>/hasil.txt`.
+
+Isi `hasil.txt` **bersih, hanya tabelnya saja** — tidak ada baris
+progress, tidak ada ringkasan, tidak ada catatan error:
+
+```text
+total allocation | address | base elig/tidak | qyro elig/tidak
+74 | 0x0000000000000000000000000000000000000000 | TIDAK | ELIG
+0 | 0xbd94e713cce4ef894dcc436ca996b46438ccecc4 | TIDAK | TIDAK
+0 | 0x000000000000000000000000000000000000dEaD | TIDAK | ?
+```
+
+- Urutannya sama seperti tabel final layar: total allocation
+  terbanyak dulu (descending, stable); `--no-sort` = urutan file.
+- Angka total allocation di file pakai **angka polos tanpa pemisah
+  ribuan** (`1250`, bukan `1,250`) supaya gampang diparse/dijumlah ulang.
+- `base`/`qyro` isinya `ELIG` / `TIDAK` / `?` sama seperti tabel layar.
+- Mode **single** (`node eligibility.js 0x...`) ikut aturan sama:
+  `hasil.txt` berisi header + 1 baris alamat itu. Mode `--receipt`
+  tidak menulis file.
+
+Aturan `--out` & `--no-out`:
+
+- **`--out` menggantikan nama default.** `--out hasil.csv` hanya
+  menulis CSV itu (tidak ada `hasil.txt`), `--out custom.txt` hanya
+  menulis `custom.txt` itu, `--out hasil.json` hanya JSON itu.
+- **`--no-out`** menjalankan batch/single **tanpa menyimpan file
+  apa pun** (berguna untuk uji/CI).
+- **`--json` tidak mematikan penyimpanan** — batch `--json` tetap
+  menyimpan `hasil.txt`, kecuali ditambah `--no-out`.
+- Bila penulisan file **gagal** (izin folder dsb), errornya ditampilkan
+  apa adanya, tidak ada klaim "tersimpan", dan exit code jadi `2`.
+
+`hasil.txt` (juga `hasil.csv`/`hasil.json`) sudah masuk `.gitignore` —
+itu file hasil jalan, bukan sumber repo.
 
 ## Mode akun (opsional, `--account`)
 

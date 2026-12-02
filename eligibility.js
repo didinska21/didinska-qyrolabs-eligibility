@@ -45,13 +45,16 @@
  *   node eligibility.js --address 0xAlamatEVM [--json]
  *   node eligibility.js --account [--json]     # dari token di .env
  *   node eligibility.js --receipt <receiptId>  # cek registrasi (read-only)
- *   node eligibility.js --file wallets.txt [--json] [--out hasil.json|hasil.csv] [--concurrency 3] [--no-progress] [--timeout 15] [--no-sort]
+ *   node eligibility.js --file wallets.txt [--json] [--out hasil.txt|hasil.json|hasil.csv] [--concurrency 3] [--no-progress] [--timeout 15] [--no-sort] [--no-out]
  *   node eligibility.js --batch wallets.txt    # alias --file
  *   node eligibility.js wallets.txt            # posisional .txt/.csv/.json = file batch
  *   node eligibility.js --selftest             # codec seroval + parser file offline
  *
  * Format hasil utama (permintaan Bos):
  *   total allocation | address | base elig/tidak | qyro elig/tidak
+ * Hasil batch & single OTOMATIS tersimpan ke hasil.txt di CWD (format
+ * tabel di atas, angka polos tanpa pemisah ribuan). --out <file>
+ * MENGGANTIKAN nama default itu (.txt/.csv/.json). --no-out = tanpa file.
  *
  * Exit code single: 0 = ELIGIBLE · 1 = TIDAK ELIGIBLE · 2 = BELUM TAHU / INCOMPLETE / ERROR
  * Exit code batch: 2 bila ada BELUM TAHU/INVALID/error · 0 bila >=1 ELIGIBLE (dan bersih) · 1 bila semua TIDAK
@@ -385,6 +388,47 @@ export function resultRowLine(r) {
   return `${f.total_allocation.toLocaleString("en-US")} | ${r.address} | ${f.base_elig} | ${f.qyro_elig}`;
 }
 
+// ------------------------------------------------------------ file hasil .txt
+// Isi hasil.txt BERSIH: header persis + satu baris per wallet, angka polos
+// TANPA pemisah ribuan (1250, bukan 1,250) supaya gampang diparse/dijumlah.
+// Menerima baris hasil batch (punya total_allocation/base_elig/qyro_elig)
+// maupun hasil cek mentah (punya game/base/verdict).
+export function formatTxtRow(r) {
+  let total, baseE, qyroE;
+  if (r && (r.base_elig !== undefined || r.qyro_elig !== undefined)) {
+    total = Number(r.total_allocation ?? r.total ?? 0);
+    baseE = r.base_elig ?? "?";
+    qyroE = r.qyro_elig ?? "?";
+  } else {
+    const f = flatFields(r);
+    total = f.total_allocation;
+    baseE = f.base_elig;
+    qyroE = f.qyro_elig;
+  }
+  return `${total} | ${r.address} | ${baseE} | ${qyroE}`;
+}
+
+export function formatTxtContent(rows) {
+  return [RESULT_HEADER, ...rows.map(formatTxtRow)].join("\n") + "\n";
+}
+
+// Tulis file hasil sesuai ekstensi. Default (tanpa --out) = hasil.txt.
+// Mengembalikan path absolut yang tertulis; throw bila gagal.
+export function writeResultFile(targetPath, orderedResults, allResults, summary) {
+  const abs = path.resolve(process.cwd(), targetPath);
+  const ext = path.extname(abs).toLowerCase();
+  if (ext === ".txt") {
+    fs.writeFileSync(abs, formatTxtContent(orderedResults));
+  } else if (ext === ".csv") {
+    const header = "total_allocation,address,base_elig,qyro_elig,label,error";
+    const rows = allResults.map((r) => [r.total_allocation ?? r.total ?? 0, r.address, r.base_elig ?? "?", r.qyro_elig ?? "?", r.label, r.error].map(csvEscape).join(","));
+    fs.writeFileSync(abs, header + "\n" + rows.join("\n") + "\n");
+  } else {
+    fs.writeFileSync(abs, JSON.stringify({ summary, results: allResults }, null, 2) + "\n");
+  }
+  return abs;
+}
+
 // ------------------------------------------------------------ progress batch
 // Baris progress yang menggulir ke bawah, satu per wallet SELESAI.
 // label pendek: ELIGIBLE -> ELIG, TIDAK ELIGIBLE -> TIDAK, selain itu BELUM TAHU.
@@ -677,7 +721,7 @@ export function sortByAllocationDesc(list) {
     .map(({ r }) => r);
 }
 
-async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile = null, showProgress = true, timeoutSec = 15, sortDesc = true } = {}) {
+async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile = null, noOut = false, showProgress = true, timeoutSec = 15, sortDesc = true } = {}) {
   const { entries, invalid } = parsed;
   const conc = Math.min(10, Math.max(1, Math.floor(concurrency) || 3));
   const results = new Array(entries.length);
@@ -774,18 +818,19 @@ async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile =
     totalAllocationAll: results.reduce((sum, r) => sum + (r.total_allocation ?? r.total ?? 0), 0),
   };
 
-  // --out
-  if (outFile) {
-    const ext = path.extname(outFile).toLowerCase();
-    if (ext === ".csv") {
-      const header = "total_allocation,address,base_elig,qyro_elig,label,error";
-      const rows = allResults.map((r) => [r.total_allocation ?? r.total ?? 0, r.address, r.base_elig ?? "?", r.qyro_elig ?? "?", r.label, r.error].map(csvEscape).join(","));
-      fs.writeFileSync(outFile, header + "\n" + rows.join("\n") + "\n");
-    } else {
-      // default json
-      fs.writeFileSync(outFile, JSON.stringify({ summary, results: allResults }, null, 2) + "\n");
+  // Simpan hasil ke file: default hasil.txt di CWD; --out MENGGANTIKAN
+  // nama default (.txt/.csv/.json); --no-out = tidak menyimpan apa pun.
+  // --json (stdout) TIDAK mematikan penyimpanan default ini.
+  let savedPath = null;
+  let writeError = null;
+  let writeTarget = null;
+  if (!noOut) {
+    writeTarget = outFile || "hasil.txt";
+    try {
+      savedPath = writeResultFile(writeTarget, orderedResults, allResults, summary);
+    } catch (e) {
+      writeError = e;
     }
-    logHuman(`Hasil lengkap disimpan ke ${outFile}`);
   }
 
   if (jsonOut) {
@@ -809,6 +854,13 @@ async function runBatch(q, parsed, { concurrency = 3, jsonOut = false, outFile =
     console.log(`\nRINGKASAN: total dicek ${summary.checked} · ELIGIBLE ${summary.eligible} · TIDAK ${summary.notEligible} · BELUM TAHU ${summary.unknown} · INVALID ${summary.invalid} · total alokasi semua wallet ${summary.totalAllocationAll.toLocaleString("en-US")} $QYRO · total alokasi eligible ${summary.totalAllocationEligible.toLocaleString("en-US")} $QYRO`);
   }
 
+  if (writeError) {
+    console.error(`Gagal menyimpan hasil ke ${path.resolve(process.cwd(), writeTarget || "hasil.txt")}: ${writeError.message}`);
+  } else if (savedPath) {
+    logHuman(`Hasil tersimpan: ${savedPath}`);
+  }
+
+  if (writeError) return 2;
   if (summary.unknown > 0 || summary.invalid > 0 || results.some((r) => r.error)) return 2;
   if (summary.eligible >= 1) return 0;
   return 1;
@@ -916,7 +968,21 @@ function selftest() {
   console.assert(sorted.map((r) => r.total_allocation).join(",") === "1250,1250,74,0", sorted);
   console.assert(sorted[0].address === "a1" && sorted[1].address === "a3", sorted); // tie: urutan file asli dulu
   console.assert(unsorted[0].address === "a0", unsorted); // input tidak dimutasi urutannya
-  console.log("SELFTEST OK — seroval codec + logika vonis oe() + parser file (txt/csv/json, dedup, invalid) + base_elig/qyro_elig + progress + sortir descending (stable) cocok ✔");
+  // --- formatter file hasil .txt (offline) ---
+  const txtRows = sortByAllocationDesc([
+    { address: A1, total_allocation: 0, base_elig: "TIDAK", qyro_elig: "TIDAK" },
+    { address: A2, total_allocation: 1250, base_elig: "ELIG", qyro_elig: "ELIG" },
+    { address: "0x2222222222222222222222222222222222222222", total_allocation: 74, base_elig: "TIDAK", qyro_elig: "ELIG" },
+  ]);
+  const txtContent = formatTxtContent(txtRows);
+  const txtLines = txtContent.trimEnd().split("\n");
+  console.assert(txtLines[0] === "total allocation | address | base elig/tidak | qyro elig/tidak", txtLines);
+  console.assert(txtLines.length === 4, txtLines); // header + 3 baris, tanpa ringkasan/progress
+  console.assert(txtLines[1] === `1250 | ${A2} | ELIG | ELIG`, txtLines); // descending + angka polos
+  console.assert(!txtContent.includes("1,250"), txtContent); // tanpa pemisah ribuan
+  console.assert(txtLines[2].startsWith("74 | ") && txtLines[3].startsWith("0 | "), txtLines);
+  console.assert(formatTxtRow({ ...c1, address: A1 }) === `100 | ${A1} | TIDAK | ELIG`, formatTxtRow({ ...c1, address: A1 }));
+  console.log("SELFTEST OK — seroval codec + logika vonis oe() + parser file (txt/csv/json, dedup, invalid) + base_elig/qyro_elig + progress + sortir descending (stable) + formatter hasil.txt cocok ✔");
   return 0;
 }
 
@@ -929,8 +995,8 @@ Pakai:
   node eligibility.js --address 0xAlamatEVM [--json]
   node eligibility.js --account [--json]
   node eligibility.js --receipt <receiptId> [--json]
-  node eligibility.js --file wallets.txt [--json] [--out hasil.json|hasil.csv] [--concurrency 3] [--no-progress] [--timeout 15] [--no-sort]
-  node eligibility.js --batch wallets.txt [--json] [--out hasil.csv]
+  node eligibility.js --file wallets.txt [--json] [--out hasil.txt|hasil.json|hasil.csv] [--concurrency 3] [--no-progress] [--timeout 15] [--no-sort] [--no-out]
+  node eligibility.js --batch wallets.txt [--json] [--out custom.txt]
   node eligibility.js wallets.txt [--json]
   node eligibility.js --selftest
 
@@ -953,8 +1019,16 @@ single tetap 30 dtk x 3). Timeout -> BELUM TAHU, bukan TIDAK.
 Format hasil utama: total allocation | address | base elig/tidak | qyro elig/tidak
   base_elig/qyro_elig = ELIG / TIDAK / ? (? = sumber error/unavailable, mis. Multiple accounts).
   --out CSV kolom: total_allocation,address,base_elig,qyro_elig,label,error
-Exit code single: 0 ELIGIBLE · 1 TIDAK · 2 BELUM TAHU/error.
-Exit code batch: 2 bila ada BELUM TAHU/INVALID/error · 0 bila >=1 ELIGIBLE · 1 bila semua TIDAK.`);
+FILE HASIL: batch & single OTOMATIS menyimpan hasil.txt di CWD, isinya
+  HANYA header + baris tabel di atas (angka polos tanpa pemisah ribuan,
+  terurut alokasi descending; --no-sort = urutan file). Tanpa --out,
+  file itu bernama persis hasil.txt. --out <file> MENGGANTIKAN default
+  (--out hasil.csv hanya menulis csv itu, --out custom.txt hanya
+  custom.txt itu). --no-out = tidak menyimpan file apa pun. --json
+  tetap menyimpan hasil.txt kecuali --no-out. Gagal menulis file ->
+  error ditampilkan + exit 2.
+Exit code single: 0 ELIGIBLE · 1 TIDAK · 2 BELUM TAHU/error/gagal-tulis.
+Exit code batch: 2 bila ada BELUM TAHU/INVALID/error/gagal-tulis · 0 bila >=1 ELIGIBLE · 1 bila semua TIDAK.`);
 }
 
 async function main() {
@@ -992,7 +1066,14 @@ async function main() {
   const bi = args.indexOf("--batch");
   if (bi >= 0 && !batchFile) batchFile = args[bi + 1] || null;
   if (!batchFile) {
-    const posFile = args.find((a) => /\.(txt|csv|json)$/i.test(a) && !a.startsWith("--"));
+    // posisional file: lewati nilai milik flag lain (--out, --concurrency, --timeout, --receipt, --address)
+    const valueFlags = new Set(["--out", "--concurrency", "--timeout", "--receipt", "--address"]);
+    let skipNext = false;
+    const posFile = args.find((a) => {
+      if (skipNext) { skipNext = false; return false; }
+      if (valueFlags.has(a)) { skipNext = true; return false; }
+      return /\.(txt|csv|json)$/i.test(a) && !a.startsWith("--");
+    });
     if (posFile) batchFile = posFile;
   }
   if (batchFile || args.includes("--file") || args.includes("--batch")) {
@@ -1015,7 +1096,8 @@ async function main() {
       return 2;
     }
     const sortDesc = !args.includes("--no-sort");
-    return runBatch(q, parsed, { concurrency, jsonOut, outFile, showProgress, timeoutSec, sortDesc });
+    const noOut = args.includes("--no-out");
+    return runBatch(q, parsed, { concurrency, jsonOut, outFile, noOut, showProgress, timeoutSec, sortDesc });
   }
 
   // Tentukan alamat target
@@ -1085,6 +1167,24 @@ Isi alamat EVM di profil QyroLabs, atau cek langsung: node eligibility.js 0xAlam
   } else {
     printHuman(result);
   }
+  // Single juga otomatis menyimpan hasil.txt (header + 1 baris), kecuali
+  // --no-out. --out menggantikan nama default (.txt/.csv/.json — untuk
+  // csv/json single, isinya baris tunggal hasil ini dalam format itu).
+  let writeFailed = false;
+  if (!args.includes("--no-out")) {
+    const oi2 = args.indexOf("--out");
+    const target = oi2 >= 0 ? (args[oi2 + 1] || "hasil.txt") : "hasil.txt";
+    try {
+      const flat = { address: result.address, ...flatFields(result), label: "", error: result.gameError || result.baseError || "" };
+      const saved = writeResultFile(target, [flat], [flat], null);
+      if (jsonOut) console.error(`Hasil tersimpan: ${saved}`);
+      else console.log(`Hasil tersimpan: ${saved}`);
+    } catch (e) {
+      writeFailed = true;
+      console.error(`Gagal menyimpan hasil ke ${path.resolve(process.cwd(), target)}: ${e.message}`);
+    }
+  }
+  if (writeFailed) return 2;
   if (label === "ELIGIBLE") return 0;
   if (label === "TIDAK ELIGIBLE") return 1;
   return 2;

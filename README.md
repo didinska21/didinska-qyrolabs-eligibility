@@ -275,6 +275,42 @@ Aturan `--out` & `--no-out`:
 `hasil.txt` (juga `hasil.csv`/`hasil.json`) sudah masuk `.gitignore` —
 itu file hasil jalan, bukan sumber repo.
 
+## Filter hasil — hapus yang tidak ada balance (baru v1.6.0)
+
+Hasil 34k address itu sebagian besar baris `0` — susah dibaca manual.
+`filter.js` menyaring file hasil yang **sudah ada**, murni **offline**:
+tidak memanggil server, tidak cek ulang satu alamat pun.
+
+```bash
+node filter.js                                    # hasil.txt -> hasil-filter.txt
+node filter.js hasil.txt bersih.txt               # nama file bebas
+node filter.js hasil.txt --out bersih.txt         # sama, pakai flag
+node filter.js hasil.txt --in-place               # timpa hasil.txt langsung sampai bersih
+node filter.js hasil.txt --min 2                  # buang juga dust bernilai 1 (simpan >= 2)
+node filter.js --selftest                         # tes offline parser/filter
+```
+
+Aturan filternya:
+
+- Yang disimpan hanya baris dengan **total allocation >= ambang**
+  (default `--min 1`, artinya yang `0` / tidak ada balance-nya dihapus)
+  **dan** alamatnya valid `0x` + 40 hex.
+- Baris header selalu dipertahankan sebagai baris pertama output,
+  urutan baris tidak diubah (tetap descending dari checker).
+- Baris rusak (tidak terparse / alamat rusak) ikut dihapus, tapi
+  **dihitung dan dilaporkan** — tidak dibuang diam-diam.
+- Layar melaporkan: baris data terbaca, disimpan berapa, dihapus
+  berapa (rinci balance kurang vs rusak), dan total allocation dari
+  yang disimpan.
+- Bila semua baris `0`, file output tetap dibuat berisi header saja
+  dan laporannya menyatakan jelas `0` yang disimpan (exit code tetap 0).
+- File tidak ditemukan / argumen salah → exit code `2` + pesan jelas.
+
+> **Peringatan:** jalankan filter di folder tempat `hasil.txt` berada
+> (di VPS: folder repo ini). File asli **tidak** tertimpa kecuali kamu
+> pakai `--in-place` — tanpa flag itu hasilnya masuk ke
+> `hasil-filter.txt` (atau nama `--out` kamu), file aslinya utuh.
+
 ## Mode akun (opsional, `--account`)
 
 Kalau kamu nggak hafal alamat EVM yang kamu daftarkan di profil QyroLabs,

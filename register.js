@@ -1,0 +1,673 @@
+#!/usr/bin/env node
+/**
+ * QyroLabs — $QYRO Airdrop REGISTRATION (Node.js, zero dependency)
+ * =================================================================
+ * Pendamping eligibility.js. Checker itu READ-ONLY; script INI yang
+ * melakukan registrasi airdrop (satu-satunya penulisan ke server).
+ *
+ * Hasil REA bundle LIVE https://qyrolabs.space/eligibility
+ * (2 Des 2026 + REA ulang 6 Des 2026 — lihat REA-FINDINGS.md):
+ *
+ * Registrasi di situs = POST serverFn PUBLIK tanpa auth:
+ *   register  47ce1ab0de6bb548a0389b52ddf4f8f1745f0c9aa1d2861218248eb44ba77321
+ *             input {address, xUsername, receiptId}
+ *   receipt   017a8c071de4a0d86c526575b62c36117ab84d1f7f16df0b280aee4a97bbc3b2
+ *             input {receiptId} -> objek registrasi {wallet_address, x_username, ...}
+ *
+ * receiptId di situs = crypto.randomUUID() yang disimpan per alamat di
+ * localStorage key `qyro-airdrop-receipt:<address-lowercase>`. Di sini
+ * receiptId disimpan di file state (default registrasi.json) — SIMPAN
+ * FILE ITU AMAN: receiptId adalah bukti/kredensial registrasi untuk
+ * dipakai saat claim dibuka ("Wallet ownership will be checked when
+ * claiming opens").
+ *
+ * Username X dinormalisasi persis fungsi O() di bundle live:
+ *   trim -> buang prefix https?://(www.)?(x|twitter).com/ -> buang @
+ *   -> buang /?... sesudahnya -> wajib ^[A-Za-z0-9_]{1,15}$ -> lowercase.
+ * Join Telegram + follow X di situs dilacak LOKAL (visited-link) —
+ * script ini tidak bisa dan tidak berpura-pura melakukannya; yang
+ * dikirim server cuma {address, xUsername, receiptId}.
+ *
+ * Transport sama persis seperti eligibility.js: POST
+ * https://qyrolabs.space/_serverFn/<hash>, header x-tsr-serverFn: true
+ * + Origin/Referer https://qyrolabs.space/ (tanpa Origin -> 403),
+ * body amplop seroval {"t":...,"f":0,"m":[]}. Codec seroval di bawah
+ * adalah salinan pola eligibility.js (file itu menjalankan main() saat
+ * di-import, jadi tidak bisa di-import sebagai library).
+ *
+ * Alur per alamat: submit registrasi -> VERIFIKASI dengan memanggil
+ * fungsi receipt memakai receiptId yang sama -> cocokkan
+ * wallet_address (case-insensitive):
+ *   cocok          -> TERCATAT
+ *   tidak cocok / kosong / error dari fungsi receipt -> GAGAL_VERIF
+ *   error server saat submit -> ERROR (pesan server dicatat apa adanya)
+ * State ditulis ulang SETIAP alamat selesai — run terputus tidak
+ * menghilangkan catatan. Rerun: alamat TERCATAT dilewati (kecuali
+ * --force); ERROR/GAGAL_VERIF dicoba lagi (receiptId lama dipakai
+ * ulang, sama seperti situs memakai ulang yang tersimpan).
+ *
+ * TIDAK ADA private key di script ini — registrasi memang tidak
+ * membutuhkannya (tidak ada tanda tangan apa pun di protokolnya).
+ *
+ * Usage:
+ *   node register.js --file hasil.txt --x didinska0610
+ *   node register.js --file hasil.txt --x didinska0610 --limit 5
+ *   node register.js --file hasil.txt --x didinska0610 --dry-run
+ *   node register.js --receipt-only <receiptId>
+ *   node register.js --selftest
+ *
+ * Exit code: 0 = bersih & >=1 TERCATAT · 1 = bersih tapi 0 TERCATAT ·
+ *            2 = ada ERROR/GAGAL_VERIF/INVALID / argumen / file error
+ */
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+
+const BASE = "https://qyrolabs.space";
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+
+const FN = {
+  register: "47ce1ab0de6bb548a0389b52ddf4f8f1745f0c9aa1d2861218248eb44ba77321",
+  receipt: "017a8c071de4a0d86c526575b62c36117ab84d1f7f16df0b280aee4a97bbc3b2",
+};
+
+// ------------------------------------------------------------ seroval codec
+// Salinan setia codec eligibility.js (port dari qyro_claim.py).
+const SER_CONST = { 0: null, 1: null, 2: true, 3: false }; // 1 = undefined -> null
+
+export function serEncode(value) {
+  let nextId = 0;
+  const enc = (v) => {
+    if (v === null || v === undefined) return { t: 2, s: v === undefined ? 1 : 0 };
+    if (v === true) return { t: 2, s: 2 };
+    if (v === false) return { t: 2, s: 3 };
+    if (typeof v === "number") return { t: 0, s: v };
+    if (typeof v === "string") return { t: 1, s: v };
+    if (Array.isArray(v)) {
+      const i = nextId++;
+      return { t: 9, i, a: v.map(enc) };
+    }
+    if (typeof v === "object") {
+      const i = nextId++;
+      const keys = Object.keys(v);
+      return { t: 10, i, p: { k: keys, v: keys.map((k) => enc(v[k])) }, o: 0 };
+    }
+    throw new TypeError(`cannot seroval-encode ${typeof v}`);
+  };
+  return { t: enc(value), f: 0, m: [] };
+}
+
+export function serDecode(node) {
+  if (!node || typeof node !== "object" || !("t" in node)) return node;
+  const t = node.t;
+  if (t === 0) {
+    const s = node.s;
+    return typeof s === "string" && (s.includes(".") || s.includes("e"))
+      ? Number(s)
+      : s;
+  }
+  if (t === 1) return node.s;
+  if (t === 2) return SER_CONST[node.s] ?? null;
+  if (t === 3) return Number(node.s);
+  if (t === 5) return node.s; // Date -> ISO string
+  if (t === 9) return (node.a || []).map(serDecode);
+  if (t === 10 || t === 11) {
+    const p = node.p || {};
+    const out = {};
+    (p.k || []).forEach((k, idx) => {
+      out[k] = serDecode((p.v || [])[idx]);
+    });
+    return out;
+  }
+  if (t === 25) {
+    const s = node.s || {};
+    const msg = s.message;
+    return {
+      __error__:
+        msg && typeof msg === "object" ? serDecode(msg) : String(msg),
+    };
+  }
+  return node;
+}
+
+// ------------------------------------------------------------ HTTP + client
+// Pola request() eligibility.js; timeout/retry diatur pemanggil
+// (registrasi: 15 dtk x 2 percobaan per panggilan, pola batch checker).
+async function request(url, { method = "GET", body = null, headers = {}, timeoutMs = 15000, tries = 2 } = {}) {
+  let last;
+  const maxTries = Math.max(1, Math.floor(tries) || 1);
+  for (let attempt = 0; attempt < maxTries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method,
+        body,
+        headers: { "User-Agent": UA, ...headers },
+        signal: AbortSignal.timeout(Math.max(1000, timeoutMs)),
+      });
+      return { status: res.status, text: await res.text() };
+    } catch (e) {
+      last = e;
+      if (attempt + 1 < maxTries) await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+    }
+  }
+  throw last;
+}
+
+/** Panggil serverFn POST publik (tanpa auth), kembalikan result / {__error__} / {__http__,__raw__}. */
+async function callFn(hash, data, callOpts = {}) {
+  const headers = {
+    "x-tsr-serverFn": "true",
+    Origin: BASE,
+    Referer: BASE + "/",
+    accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  const body = JSON.stringify(serEncode({ data: data ?? {} }));
+  const { status, text } = await request(`${BASE}/_serverFn/${hash}`, {
+    method: "POST",
+    body,
+    headers,
+    timeoutMs: callOpts.timeoutMs ?? 15000,
+    tries: callOpts.tries ?? 2,
+  });
+  let out;
+  try {
+    out = serDecode(JSON.parse(text));
+  } catch {
+    return { __http__: status, __raw__: text.slice(0, 300) };
+  }
+  if (out && typeof out === "object" && "result" in out) {
+    const err = out.error;
+    if (err && typeof err === "object" && err.__error__) {
+      return { __error__: err.__error__ };
+    }
+    return out.result;
+  }
+  return out;
+}
+
+// ------------------------------------------------------------ username X
+// Persis fungsi O() di bundle live (6 Des 2026):
+//   e.trim().replace(/^https?:\/\/(www\.)?(x|twitter)\.com\//i,"")
+//     .replace(/^@/,"").replace(/[/?].*$/,"")
+//   lalu /^[A-Za-z0-9_]{1,15}$/ ? lowercase : null
+export function normalizeXUsername(input) {
+  if (typeof input !== "string") return null;
+  const t = input
+    .trim()
+    .replace(/^https?:\/\/(www\.)?(x|twitter)\.com\//i, "")
+    .replace(/^@/, "")
+    .replace(/[/?].*$/, "");
+  return /^[A-Za-z0-9_]{1,15}$/.test(t) ? t.toLowerCase() : null;
+}
+
+// ------------------------------------------------------------ parser file input
+// Menerima: (1) hasil.txt checker v1.5+ "total | address | base | qyro"
+// (+ baris headernya), (2) CSV hasil checker (header
+// total_allocation,address,...), (3) daftar alamat polos 1/baris
+// (label & komentar # boleh). Urutan file DIPERTAHANKAN persis —
+// hasil.txt sudah terurut alokasi terbesar dulu, jangan diacak.
+// Dedup case-insensitive; baris rusak = INVALID tercatat, tidak crash.
+export const ADDRESS_RE = /0x[0-9a-fA-F]{40}/;
+const isEvmAddress = (s) => typeof s === "string" && /^0x[0-9a-fA-F]{40}$/.test(s.trim());
+
+function parseCsvLine(line) {
+  const cells = [];
+  let cur = "";
+  let inQ = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQ) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i++; }
+        else inQ = false;
+      } else cur += ch;
+    } else if (ch === '"') inQ = true;
+    else if (ch === ",") { cells.push(cur); cur = ""; }
+    else cur += ch;
+  }
+  cells.push(cur);
+  return cells.map((c) => c.trim());
+}
+
+function toNumberOrNull(v) {
+  if (v === null || v === undefined) return null;
+  const n = Number(String(v).replace(/,/g, "").trim());
+  return Number.isFinite(n) ? n : null;
+}
+
+export function parseRegisterContent(content) {
+  const lines = String(content).split(/\r?\n/);
+  const raw = [];
+  let csvHeader = null; // {addrIdx, totalIdx}
+  for (const lineRaw of lines) {
+    const line = lineRaw.trim();
+    if (!line) continue;
+    if (line.startsWith("#")) continue;
+    // Header CSV checker
+    if (/^total_allocation\s*,/i.test(line) || (csvHeader === null && /^[^0x]*address/i.test(line) && line.includes(",") && !ADDRESS_RE.test(line))) {
+      const cells = parseCsvLine(line).map((c) => c.toLowerCase());
+      const addrIdx = cells.findIndex((c) => /address|wallet|evm/.test(c));
+      const totalIdx = cells.findIndex((c) => /total/.test(c));
+      csvHeader = { addrIdx: addrIdx >= 0 ? addrIdx : 1, totalIdx };
+      continue;
+    }
+    // Header tabel hasil.txt checker: "total allocation | address | ..."
+    if (line.includes("|") && !ADDRESS_RE.test(line) && /total allocation/i.test(line)) continue;
+    const m = line.match(ADDRESS_RE);
+    if (!m) {
+      raw.push({ address: null, total: null, raw: line });
+      continue;
+    }
+    const address = m[0];
+    let total = null;
+    if (csvHeader) {
+      const cells = parseCsvLine(line);
+      if (csvHeader.totalIdx >= 0) total = toNumberOrNull(cells[csvHeader.totalIdx]);
+    } else if (line.includes("|")) {
+      const cells = line.split("|").map((c) => c.trim());
+      total = toNumberOrNull(cells[0]);
+    } else {
+      // daftar polos: angka polos di awal baris (sebelum alamat) dianggap total
+      const before = line.slice(0, line.indexOf(address)).trim();
+      if (/^[\d.,]+$/.test(before)) total = toNumberOrNull(before);
+    }
+    raw.push({ address, total, raw: line });
+  }
+  const seen = new Map();
+  const entries = [];
+  const invalid = [];
+  let duplicates = 0;
+  for (const item of raw) {
+    if (!item.address || !isEvmAddress(item.address)) {
+      invalid.push({ raw: item.raw, error: "tidak ada alamat EVM valid (0x + 40 hex)" });
+      continue;
+    }
+    const key = item.address.toLowerCase();
+    if (seen.has(key)) { duplicates++; continue; }
+    seen.set(key, true);
+    entries.push({ address: item.address, total: item.total ?? null });
+  }
+  return { entries, invalid, duplicates };
+}
+
+// ------------------------------------------------------------ state file
+// registrasi.json: {version, updatedAt, entries: {<addr-lowercase>: {...}}}
+export function loadState(stateFile) {
+  try {
+    if (fs.existsSync(stateFile)) {
+      const data = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      if (data && typeof data === "object" && data.entries && typeof data.entries === "object") {
+        return data;
+      }
+    }
+  } catch (e) {
+    console.error(`Peringatan: state ${stateFile} tidak terbaca (${e.message}) — mulai dari kosong.`);
+  }
+  return { version: 1, updatedAt: null, entries: {} };
+}
+
+export function saveState(stateFile, state) {
+  state.updatedAt = new Date().toISOString();
+  const tmp = `${stateFile}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n");
+  fs.renameSync(tmp, stateFile);
+  try { fs.chmodSync(stateFile, 0o600); } catch { /* abaikan */ }
+}
+
+/** Alamat dilewati bila sudah TERCATAT (kecuali --force). */
+export function shouldSkip(stateEntry, force) {
+  return !force && !!stateEntry && stateEntry.status === "TERCATAT";
+}
+
+function shortJson(v, max = 400) {
+  try {
+    const s = JSON.stringify(v);
+    return s.length > max ? s.slice(0, max) + "…" : s;
+  } catch {
+    return String(v);
+  }
+}
+
+// ------------------------------------------------------------ satu alamat
+async function registerOne(address, xUsername, prevEntry, callOpts) {
+  // receiptId: pakai ulang yang lama bila ada (persis perilaku situs),
+  // kalau belum ada buat UUID v4 baru.
+  const receiptId =
+    prevEntry && typeof prevEntry.receiptId === "string" && prevEntry.receiptId
+      ? prevEntry.receiptId
+      : crypto.randomUUID();
+  const base = {
+    address,
+    xUsername,
+    receiptId,
+    total: prevEntry && prevEntry.total !== undefined ? prevEntry.total : undefined,
+    at: new Date().toISOString(),
+  };
+  // 1) submit registrasi
+  let submit;
+  try {
+    submit = await callFn(FN.register, { address, xUsername, receiptId }, callOpts);
+  } catch (e) {
+    return { ...base, status: "ERROR", message: `submit gagal jaringan: ${e?.message || e}` };
+  }
+  if (!submit || typeof submit !== "object" || submit.__error__ || submit.__http__) {
+    const msg = submit?.__error__
+      ? String(submit.__error__)
+      : `submit HTTP ${submit?.__http__ ?? "?"}: ${submit?.__raw__ ?? ""}`;
+    return { ...base, status: "ERROR", message: msg, submitResponse: shortJson(submit) };
+  }
+  // 2) verifikasi lewat fungsi receipt
+  let receipt;
+  try {
+    receipt = await callFn(FN.receipt, { receiptId }, callOpts);
+  } catch (e) {
+    return { ...base, status: "GAGAL_VERIF", message: `receipt gagal jaringan: ${e?.message || e}`, submitResponse: shortJson(submit) };
+  }
+  if (
+    receipt &&
+    typeof receipt === "object" &&
+    !receipt.__error__ &&
+    typeof receipt.wallet_address === "string" &&
+    receipt.wallet_address.toLowerCase() === address.toLowerCase()
+  ) {
+    return {
+      ...base,
+      status: "TERCATAT",
+      message: "",
+      submitResponse: shortJson(submit),
+      receiptResponse: shortJson(receipt),
+    };
+  }
+  const msg = receipt?.__error__
+    ? `receipt error: ${String(receipt.__error__)}`
+    : `receipt tidak cocok/kosong: ${shortJson(receipt, 200)}`;
+  return { ...base, status: "GAGAL_VERIF", message: msg, submitResponse: shortJson(submit), receiptResponse: shortJson(receipt) };
+}
+
+// ------------------------------------------------------------ batch
+async function runBatch(entries, parsed, opts) {
+  const { xUsername, limit, concurrency, stateFile, dryRun, force, showProgress } = opts;
+  const state = loadState(stateFile);
+  const todoAll = limit > 0 ? entries.slice(0, limit) : entries;
+  const total = todoAll.length;
+  const conc = Math.min(5, Math.max(1, Math.floor(concurrency) || 2));
+  const callOpts = { timeoutMs: 15000, tries: 2 };
+
+  const counts = { tercatat: 0, gagalVerif: 0, error: 0, dilewati: 0, dry: 0 };
+  const logProgress = (...a) => console.log(...a);
+
+  if (showProgress) {
+    let opener = dryRun
+      ? `DRY-RUN: menampilkan ${total} alamat yang AKAN didaftarkan (tanpa mengirim apa pun)...`
+      : `Mendaftarkan ${total} alamat...`;
+    const extras = [];
+    if (parsed.duplicates) extras.push(`${parsed.duplicates} duplikat dilewati`);
+    if (parsed.invalid.length) extras.push(`${parsed.invalid.length} baris invalid`);
+    if (extras.length) opener += ` (${extras.join(", ")})`;
+    logProgress(opener);
+    logProgress(`Username X: @${xUsername} · state: ${stateFile}${force ? " · --force (yang TERCATAT ikut diproses ulang)" : ""}`);
+  }
+
+  let completed = 0;
+  let inFlight = 0;
+  let lastProgressAt = Date.now();
+  let heartbeat = null;
+  if (showProgress && total > 0 && !dryRun) {
+    heartbeat = setInterval(() => {
+      if (completed >= total) return;
+      if (Date.now() - lastProgressAt >= 10000) {
+        logProgress(`... masih jalan: ${completed}/${total} selesai, ${inFlight} sedang diproses`);
+        lastProgressAt = Date.now();
+      }
+    }, 5000);
+    if (typeof heartbeat.unref === "function") heartbeat.unref();
+  }
+
+  let nextIdx = 0;
+  async function worker() {
+    while (true) {
+      const i = nextIdx++;
+      if (i >= todoAll.length) break;
+      const entry = todoAll[i];
+      const key = entry.address.toLowerCase();
+      const prev = state.entries[key];
+      inFlight++;
+      try {
+        if (dryRun) {
+          const rid = prev?.receiptId || "<uuid-baru-saat-run-asli>";
+          console.log(`[${i + 1}/${total}] DRY-RUN ${entry.address} — akan POST register {address, xUsername:"${xUsername}", receiptId:${rid}}${entry.total !== null ? ` · total ${entry.total}` : ""}`);
+          counts.dry++;
+          completed++;
+          lastProgressAt = Date.now();
+          continue;
+        }
+        if (shouldSkip(prev, force)) {
+          counts.dilewati++;
+          completed++;
+          lastProgressAt = Date.now();
+          if (showProgress) logProgress(`[${completed}/${total}] ${entry.address} — SUDAH TERCATAT (dilewati)`);
+          continue;
+        }
+        const prevWithTotal = { ...(prev || {}), total: entry.total ?? prev?.total ?? undefined };
+        const res = await registerOne(entry.address, xUsername, prevWithTotal, callOpts);
+        if (entry.total !== null && entry.total !== undefined) res.total = entry.total;
+        else if (res.total === undefined) delete res.total;
+        state.entries[key] = res;
+        saveState(stateFile, state); // tulis SETIAP alamat selesai
+        if (res.status === "TERCATAT") counts.tercatat++;
+        else if (res.status === "GAGAL_VERIF") counts.gagalVerif++;
+        else counts.error++;
+        completed++;
+        lastProgressAt = Date.now();
+        if (showProgress) {
+          const extra = res.status === "TERCATAT" ? "" : ` — ${res.message}`;
+          logProgress(`[${completed}/${total}] ${entry.address} — ${res.status}${extra}`);
+        }
+      } finally {
+        inFlight--;
+      }
+      if (nextIdx < todoAll.length) await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+  try {
+    await Promise.all(Array.from({ length: Math.min(conc, todoAll.length || 1) }, () => worker()));
+  } finally {
+    if (heartbeat) clearInterval(heartbeat);
+  }
+
+  console.log("");
+  if (parsed.invalid.length) {
+    console.log(`Baris INVALID (tidak diproses):`);
+    for (const inv of parsed.invalid) console.log(`  ${inv.raw} — ${inv.error}`);
+  }
+  if (dryRun) {
+    console.log(`RINGKASAN DRY-RUN: ${counts.dry} alamat akan didaftarkan · ${parsed.invalid.length} INVALID · tidak ada yang dikirim ke server, state tidak diubah.`);
+    return parsed.invalid.length ? 2 : 0;
+  }
+  console.log(`RINGKASAN: diproses ${total} · TERCATAT ${counts.tercatat} · SUDAH TERCATAT (dilewati) ${counts.dilewati} · GAGAL_VERIF ${counts.gagalVerif} · ERROR ${counts.error} · INVALID ${parsed.invalid.length}`);
+  console.log(`State tersimpan: ${path.resolve(stateFile)} — SIMPAN FILE INI AMAN (receiptId = bukti registrasi untuk claim nanti).`);
+  const gagal = counts.gagalVerif + counts.error + parsed.invalid.length;
+  if (gagal > 0) return 2;
+  if (counts.tercatat + counts.dilewati >= 1) return 0;
+  return 1;
+}
+
+// ------------------------------------------------------------ selftest
+function selftest() {
+  // normalisasi username X (fungsi O() bundle)
+  console.assert(normalizeXUsername("@Didinska0610") === "didinska0610");
+  console.assert(normalizeXUsername("didinska0610") === "didinska0610");
+  console.assert(normalizeXUsername("https://x.com/Didinska0610") === "didinska0610");
+  console.assert(normalizeXUsername("https://www.twitter.com/Foo_Bar/") === "foo_bar");
+  console.assert(normalizeXUsername("https://x.com/Foo_Bar?ref=1") === "foo_bar");
+  console.assert(normalizeXUsername("  @Some_User9  ") === "some_user9");
+  console.assert(normalizeXUsername("bad name") === null);
+  console.assert(normalizeXUsername("bad-name") === null);
+  console.assert(normalizeXUsername("") === null);
+  console.assert(normalizeXUsername("a".repeat(16)) === null);
+  console.assert(normalizeXUsername(null) === null);
+  // UUID v4
+  const u = crypto.randomUUID();
+  console.assert(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u), u);
+  // parser: hasil.txt checker (pipe + header)
+  const A1 = "0x1111111111111111111111111111111111111111";
+  const A2 = "0x000000000000000000000000000000000000dEaD";
+  const A2low = "0x000000000000000000000000000000000000dead";
+  const A3 = "0x2222222222222222222222222222222222222222";
+  const txt = [
+    "total allocation | address | base elig/tidak | qyro elig/tidak",
+    `1250 | ${A2} | ELIG | ELIG`,
+    `74 | ${A3} | TIDAK | ELIG`,
+    `0 | ${A1} | TIDAK | TIDAK`,
+  ].join("\n");
+  const p1 = parseRegisterContent(txt);
+  console.assert(p1.entries.length === 3 && p1.invalid.length === 0, p1);
+  console.assert(p1.entries[0].address === A2 && p1.entries[0].total === 1250, p1); // urutan file dipertahankan
+  console.assert(p1.entries[1].total === 74 && p1.entries[2].total === 0, p1);
+  // parser: CSV checker
+  const csv = [
+    "total_allocation,address,base_elig,qyro_elig,label,error",
+    `1250,${A2},ELIG,ELIG,,`,
+    `74,${A3},TIDAK,ELIG,,`,
+  ].join("\n");
+  const p2 = parseRegisterContent(csv);
+  console.assert(p2.entries.length === 2 && p2.entries[0].total === 1250 && p2.entries[1].address === A3, p2);
+  // parser: daftar polos + label + komentar + dedup + invalid
+  const plain = [
+    "# komentar",
+    "",
+    A1,
+    `utama, ${A2}`,
+    `${A2low} # duplikat beda case`,
+    "baris-rusak",
+    A1,
+  ].join("\n");
+  const p3 = parseRegisterContent(plain);
+  console.assert(p3.entries.length === 2 && p3.entries[0].address === A1 && p3.entries[1].address === A2, p3);
+  console.assert(p3.duplicates === 2 && p3.invalid.length === 1, p3);
+  console.assert(p3.entries[0].total === null, p3);
+  // logika skip state
+  console.assert(shouldSkip({ status: "TERCATAT" }, false) === true);
+  console.assert(shouldSkip({ status: "TERCATAT" }, true) === false);
+  console.assert(shouldSkip({ status: "ERROR" }, false) === false);
+  console.assert(shouldSkip({ status: "GAGAL_VERIF" }, false) === false);
+  console.assert(shouldSkip(null, false) === false);
+  // state roundtrip di memori (tanpa file): struktur loadState default
+  const st = loadState(path.join("/tmp", `qyro-reg-selftest-nonexistent-${Date.now()}.json`));
+  console.assert(st.version === 1 && Object.keys(st.entries).length === 0, st);
+  // codec seroval roundtrip untuk payload registrasi
+  const wire = JSON.stringify(serEncode({ data: { address: A1, xUsername: "didinska0610", receiptId: u } }));
+  const back = serDecode(JSON.parse(wire).t);
+  console.assert(back.data.address === A1 && back.data.xUsername === "didinska0610" && back.data.receiptId === u, back);
+  console.log("SELFTEST OK — normalisasi username X (O()) + UUID v4 + parser 3 format (hasil.txt/CSV/polos, dedup, invalid, urutan dipertahankan) + logika skip state + codec seroval ✔");
+  return 0;
+}
+
+// ------------------------------------------------------------ main
+function usage() {
+  console.log(`QyroLabs $QYRO Airdrop Registration
+
+Pakai:
+  node register.js --file hasil.txt --x <usernameX> [--limit n] [--concurrency n] [--state registrasi.json] [--dry-run] [--force] [--no-progress]
+  node register.js --receipt-only <receiptId>
+  node register.js --selftest
+
+--file <path>     File alamat: hasil.txt checker (total | address | ...),
+                  CSV checker (total_allocation,address,...), atau daftar
+                  alamat polos 1/baris. Urutan file dipertahankan
+                  (hasil.txt = alokasi terbesar dulu).
+--x <username>    Username X kamu. Boleh bentuk @user, user, atau URL
+                  x.com/twitter.com — dinormalisasi persis situsnya.
+--limit <n>       Proses n alamat pertama saja (anjuran run pertama: 5).
+--concurrency <n> Default 2, maks 5.
+--state <file>    Default registrasi.json di folder kerja. Isinya
+                  receiptId per alamat = bukti registrasi untuk claim.
+                  SIMPAN AMAN, jangan dishare, jangan di-commit.
+--dry-run         Cetak yang AKAN dikirim per alamat, tanpa POST apa pun.
+--force           Proses ulang juga alamat yang sudah TERCATAT.
+--receipt-only    Cek status satu receiptId lewat fungsi receipt server.
+
+Per alamat: submit registrasi lalu verifikasi via fungsi receipt.
+Status: TERCATAT / GAGAL_VERIF / ERROR — dicatat apa adanya di state.
+Rerun aman: yang TERCATAT dilewati; yang gagal dicoba lagi.
+Deadline registrasi (bundle situs): 7 December 2026.
+Exit code: 0 bersih & >=1 TERCATAT · 1 bersih tapi 0 TERCATAT · 2 ada gagal/argumen error.`);
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.includes("--selftest")) return selftest();
+  if (args.includes("--help") || args.includes("-h")) {
+    usage();
+    return 2;
+  }
+  const getVal = (flag) => {
+    const i = args.indexOf(flag);
+    return i >= 0 ? args[i + 1] || null : null;
+  };
+
+  // --receipt-only
+  const receiptOnly = getVal("--receipt-only");
+  if (receiptOnly) {
+    const r = await callFn(FN.receipt, { receiptId: receiptOnly });
+    console.log(JSON.stringify(r, null, 2));
+    if (r && !r.__error__ && !r.__http__ && typeof r === "object") {
+      if (r.wallet_address) console.log(`\nTercatat untuk wallet: ${r.wallet_address} · X: @${r.x_username ?? "?"}`);
+      return 0;
+    }
+    console.log(`\nRegistrasi tidak ditemukan / error.`);
+    return 2;
+  }
+
+  const file = getVal("--file");
+  if (!file) {
+    usage();
+    console.error(`\n--file wajib diisi.`);
+    return 2;
+  }
+  if (!fs.existsSync(file)) {
+    console.error(`File tidak ditemukan: ${file}`);
+    return 2;
+  }
+  const xRaw = getVal("--x");
+  if (!xRaw) {
+    console.error(`--x <usernameX> wajib diisi.`);
+    return 2;
+  }
+  const xUsername = normalizeXUsername(xRaw);
+  if (!xUsername) {
+    console.error(`Username X tidak valid: "${xRaw}" — harus 1-15 karakter [A-Za-z0-9_] (boleh diberi @ atau URL x.com).`);
+    return 2;
+  }
+  let parsed;
+  try {
+    parsed = parseRegisterContent(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    console.error(`Gagal membaca file ${file}: ${e.message}`);
+    return 2;
+  }
+  if (!parsed.entries.length && !parsed.invalid.length) {
+    console.error(`File ${file} kosong / tidak ada entri.`);
+    return 2;
+  }
+  const limit = Math.max(0, parseInt(getVal("--limit") || "0", 10) || 0);
+  const concurrency = Math.min(5, Math.max(1, parseInt(getVal("--concurrency") || "2", 10) || 2));
+  const stateFile = getVal("--state") || "registrasi.json";
+  return runBatch(parsed.entries, parsed, {
+    xUsername,
+    limit,
+    concurrency,
+    stateFile,
+    dryRun: args.includes("--dry-run"),
+    force: args.includes("--force"),
+    showProgress: !args.includes("--no-progress"),
+  });
+}
+
+main()
+  .then((code) => process.exit(code ?? 0))
+  .catch((e) => {
+    console.error(`ERROR: ${e.message}`);
+    process.exit(2);
+  });

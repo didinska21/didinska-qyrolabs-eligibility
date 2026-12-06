@@ -157,6 +157,47 @@ akun (dead/111…) ditolak server dengan jalur review.
 - Tiga hash ber-auth-middleware (`9fd49d…`, `3cce7c…`, `8dcbc9…`) dibuat di file ini tapi tidak dipanggil komponen eligibility — identitasnya tidak ditentukan dari bundle halaman ini.
 - Apakah registrasi (`47ce1a…`) memverifikasi follow/join beneran di server: tidak bisa dibuktikan dari bundle klien; checker ini sengaja tidak memanggilnya.
 
+## Addendum REA ulang — 6 Des 2026 (untuk register.js)
+
+REA ulang bundle live `https://qyrolabs.space/eligibility` pada
+6 Des 2026 ±21:14 WIB (HTML 37.944 byte, HTTP 200):
+
+- File eligibility berubah nama: `eligibility-C471ul5v.js`
+  (33.675 byte, SHA-256 `46992a445949a557659e7c67380d1474d23744019e673a4faa9d83f2ea353b08`),
+  menggantikan `eligibility-CRv7APmc.js` 2 Des. `index-*.js` juga baru.
+- **Hash serverFn registrasi TIDAK berubah:** `47ce1ab0de6bb548a0389b52ddf4f8f1745f0c9aa1d2861218248eb44ba77321`.
+  **Hash receipt TIDAK berubah:** `017a8c071de4a0d86c526575b62c36117ab84d1f7f16df0b280aee4a97bbc3b2`.
+  Hash game `2fd4b511…` & base `6241b492…` juga sama.
+- Input registrasi terkonfirmasi persis di bundle baru:
+  `n({data:{address:e, xUsername:s, receiptId:i}})`, receiptId dari
+  localStorage `qyro-airdrop-receipt:<address-lowercase>` atau
+  `crypto.randomUUID()`. Receipt dicek klien dengan
+  `n?.wallet_address === e`.
+- Fungsi normalisasi username di bundle baru bernama `O()`:
+  `trim -> replace(/^https?:\/\/(www\.)?(x|twitter)\.com\//i,"") ->
+  replace(/^@/,"") -> replace(/[/?].*$/,"")` lalu
+  `/^[A-Za-z0-9_]{1,15}$/` ? lowercase : null. register.js menyalinnya persis.
+- Muncul 2 serverFn BARU (bukan jalur registrasi): `94fbffd5792aeddf6e3ada127545d244bf433bf4d70fa6788b9a99edbf760842`
+  dan `cdb0ba642eb4a1a3e8df131fb64d3f1b8400d762ea219248b9e6f831e90cd91a`
+  — dipakai komponen penghubung wallet klaim sekunder
+  (`function le({address, claimWallet, onLinked})`). Tidak dipakai register.js.
+
+### Probe live register.js (6 Des 2026, SATU panggilan, sesuai izin)
+
+- Alamat acak baru dibuat lokal: `0x3bd0ce3437bbad85194220e0ffa2cef0c0615669`
+  (pasti tidak eligible), username probe `potato_probe_1`,
+  receiptId `f220095d-82ca-4efb-aa61-cb3c70e1470c`.
+- Submit registrasi → server MENOLAK dengan error persis:
+  **`This wallet is not eligible for the airdrop.`**
+  Artinya server MENEGAKKAN eligibility saat registrasi — alamat tidak
+  eligible tidak bisa didaftarkan, dan respons errornya berupa
+  `__error__` seroval seperti jalur cek.
+- Receipt untuk receiptId probe itu sesudahnya → **`null`**
+  (tidak ada registrasi tersimpan di server; konsisten dengan
+  penolakan submit).
+- Registrasi alamat ELIGIBLE beneran belum teruji live — terjadi
+  pertama kali saat pemakai menjalankan register.js dengan --limit kecil.
+
 ## Batasan
 
 - Analisis statis + probe publik saja: tidak login, tidak memakai token/cookie siapa pun, tidak submit registrasi, tidak ada transaksi on-chain.

@@ -343,14 +343,58 @@ access_token umurnya pendek (±1 jam); script memperbaruinya sendiri
 pakai refresh_token (rotasi Supabase) dan menyimpan hasilnya balik ke
 `.env` dengan chmod 600, sama seperti versi Python lamanya.
 
+## Registrasi airdrop — `register.js` (baru v1.7.0)
+
+`eligibility.js` itu READ-ONLY. Untuk MENDAFTARKAN alamat yang ELIGIBLE
+ada script terpisah: `register.js`. Registrasi di situs ternyata cuma
+POST publik `{address, xUsername, receiptId}` (tanpa login, tanpa tanda
+tangan, tanpa private key) — script ini memanggil fungsi yang sama,
+lalu MEMVERIFIKASI hasilnya lewat fungsi receipt server.
+
+**Deadline registrasi: 7 December 2026** (tertulis di bundle situs).
+
+```bash
+node register.js --file hasil.txt --x didinska0610 --limit 5   # run pertama: 5 dulu!
+node register.js --file hasil.txt --x didinska0610             # lanjutkan sisanya
+node register.js --file hasil.txt --x didinska0610 --dry-run   # lihat saja, tanpa kirim
+node register.js --receipt-only <receiptId>                    # cek status 1 receipt
+node register.js --selftest                                    # tes offline
+```
+
+Cara pakai yang dianjurkan:
+
+1. Jalan pertama pakai `--limit 5`, cek `registrasi.json` — 5 alamat
+   itu harus berstatus `TERCATAT`. Baru lanjutkan tanpa `--limit`;
+   rerun aman karena yang sudah `TERCATAT` dilewati otomatis
+   (`ERROR`/`GAGAL_VERIF` dicoba lagi; `--force` memproses ulang semua).
+2. `--file` menerima `hasil.txt` checker persis (urutan alokasi
+   terbesar dulu dipertahankan), CSV hasil checker, atau daftar alamat
+   polos 1/baris. `--x` boleh `@user`, `user`, atau URL x.com —
+   dinormalisasi persis seperti situsnya.
+3. Status per alamat jujur apa adanya: `TERCATAT` (submit diterima DAN
+   receipt server cocok), `GAGAL_VERIF` (submit jalan tapi receipt
+   tidak cocok/kosong), `ERROR` (server menolak — pesannya dicatat,
+   mis. alamat tidak eligible memang ditolak server:
+   *"This wallet is not eligible for the airdrop."*).
+4. **`registrasi.json` = SIMPAN AMAN.** Isinya receiptId per alamat —
+   itu bukti/kredensial registrasimu, dipakai saat claim dibuka
+   (situs: *"Wallet ownership will be checked when claiming opens"*).
+   Jangan dishare, jangan dikirim lewat chat; file ini sudah masuk
+   `.gitignore` dan disimpan chmod 600.
+5. Join Telegram + follow X tetap langkah manual di situs (di halaman
+   situs pun keduanya cuma dilacak lokal oleh browser, bukan yang
+   dikirim ke server — yang dikirim cuma alamat + username X).
+
+Exit code: `0` bersih & ≥1 TERCATAT · `1` bersih tapi 0 TERCATAT ·
+`2` ada gagal/INVALID/argumen error.
+
 ## Yang TIDAK dilakukan script ini
 
-- **Tidak registrasi airdrop.** Fungsi registrasi di situs
-  (`{address, xUsername, receiptId}`, deadline 7 Des 2026 di bundle) itu
-  penulisan data — lakukan manual di halaman /eligibility kalau vonismu
-  ELIGIBLE: join Telegram, follow X, isi username X.
+- **Checker (`eligibility.js`) tidak registrasi airdrop.** Registrasi
+  adalah penulisan data dan rumahnya di `register.js` (bagian di atas).
 - Tidak login, tidak membuat akun, tidak menyentuh wallet, tidak ada
-  transaksi on-chain. Semua panggilan di sini read-only.
+  transaksi on-chain. Checker murni read-only; `register.js` hanya
+  menulis registrasi airdrop itu sendiri.
 - Tidak mengarang hasil: sumber yang gagal dicek dilaporkan apa adanya
   dan vonisnya jadi BELUM TAHU, bukan ditebak.
 

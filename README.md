@@ -420,6 +420,24 @@ node register.js --file hasil.txt --x-file x.txt --tail-x <usernameEkor> --gen-p
 - Ctrl-C aman kapan pun: state tersimpan per alamat, jalankan lagi
   perintah yang sama untuk melanjutkan persis dari titik terakhir.
 
+### Proxy (v1.11.0): `--proxy` / `--proxy-file` / `--proxy-auto`
+
+Bila limit server ternyata berbasis IP, ganti jalur keluar:
+
+```bash
+cp proxies.example.txt proxies.txt   # isi proxy aslimu (sudah .gitignore)
+node register.js --file hasil.txt --x-file x.txt --tail-x <ekor> --gen-prefix <prefix> --drip --proxy-auto --proxy-file proxies.txt
+```
+
+- `--proxy http://user:pass@host:port` — satu proxy / gateway rotating
+  (atau env `QYRO_PROXY`). `--proxy-file` — daftar 1/baris,
+  **rotasi ke proxy berikutnya tiap run kena rate-limit**.
+- `--proxy-auto` — direct dulu; proxy baru aktif sesudah rate-limit
+  pertama (hemat kuota proxy berbayar).
+- Kredensial proxy tidak pernah dicetak; yang tampil di log hanya
+  `host:port`. Terowongan memakai CONNECT + TLS (fetch bawaan Node
+  tidak mendukung proxy, jadi jalur proxy memakai https.request).
+
 Cara pakai yang dianjurkan:
 
 1. Jalan pertama pakai `--limit 5`, cek `registrasi.json` — 5 alamat

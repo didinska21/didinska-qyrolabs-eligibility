@@ -1,0 +1,12 @@
+# Daftar proxy untuk register.js — SATU proxy per baris.
+# Bentuk: http://user:pass@host:port   (user:pass boleh kosong untuk proxy tanpa auth)
+#
+# Cara pakai:
+#   cp proxies.example.txt proxies.txt   lalu isi proxy ASLI kamu di proxies.txt
+#   node register.js --file hasil.txt --x-file x.txt --tail-x <ekor> --proxy-auto --proxy-file proxies.txt --drip
+#
+# PENTING: proxies.txt berisi KREDENSIAL — file itu SUDAH di-.gitignore.
+# JANGAN commit proxies.txt, jangan kirim isinya lewat chat/screenshot publik.
+# Baris di bawah ini CONTOH PALSU:
+http://user:pass@proxy1.contoh.com:8080
+http://user:pass@proxy2.contoh.com:8080

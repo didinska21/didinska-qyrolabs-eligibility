@@ -72,6 +72,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import net from "node:net";
+import tls from "node:tls";
+import https from "node:https";
 
 const BASE = "https://qyrolabs.space";
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
@@ -199,11 +202,15 @@ export function serDecode(node) {
 // ------------------------------------------------------------ HTTP + client
 // Pola request() eligibility.js; timeout/retry diatur pemanggil
 // (registrasi: 15 dtk x 2 percobaan per panggilan, pola batch checker).
-async function request(url, { method = "GET", body = null, headers = {}, timeoutMs = 15000, tries = 2 } = {}) {
+async function request(url, { method = "GET", body = null, headers = {}, timeoutMs = 15000, tries = 2, proxyProvider = null } = {}) {
   let last;
   const maxTries = Math.max(1, Math.floor(tries) || 1);
   for (let attempt = 0; attempt < maxTries; attempt++) {
     try {
+      const proxy = proxyProvider ? proxyProvider() : null;
+      if (proxy) {
+        return await proxiedRequestOnce(url, { method, body, headers, timeoutMs }, proxy);
+      }
       const res = await fetch(url, {
         method,
         body,
@@ -235,6 +242,7 @@ async function callFn(hash, data, callOpts = {}) {
     headers,
     timeoutMs: callOpts.timeoutMs ?? 15000,
     tries: callOpts.tries ?? 2,
+    proxyProvider: callOpts.proxyProvider ?? null,
   });
   let out;
   try {
@@ -250,6 +258,131 @@ async function callFn(hash, data, callOpts = {}) {
     return out.result;
   }
   return out;
+}
+
+// ------------------------------------------------------------ proxy (v1.11.0)
+// fetch bawaan Node tidak bisa lewat proxy, jadi jalur proxy memakai
+// https.request + agen CONNECT (terowongan TLS lewat proxy HTTP).
+// Kredensial proxy TIDAK PERNAH dicetak — label hanya host:port.
+export function parseProxyUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    if (!u.hostname) return null;
+    return {
+      host: u.hostname,
+      port: Number(u.port) || (u.protocol === "https:" ? 443 : 80),
+      auth: u.username ? `${decodeURIComponent(u.username)}:${decodeURIComponent(u.password || "")}` : null,
+    };
+  } catch {
+    return null;
+  }
+}
+export function proxyLabel(p) {
+  return p ? `${p.host}:${p.port}` : "direct";
+}
+export function parseProxyFileContent(content) {
+  const proxies = [];
+  const errors = [];
+  String(content).split(/\r?\n/).forEach((rawLine, idx) => {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) return;
+    const p = parseProxyUrl(line);
+    if (!p) errors.push({ line: idx + 1, raw: rawLine, error: "URL proxy tidak valid (bentuk: http://user:pass@host:port)" });
+    else proxies.push(p);
+  });
+  return { proxies, errors };
+}
+
+/** Pengelola proxy: mode langsung / selalu / auto (aktif sesudah
+ *  rate-limit pertama) + rotasi round-robin tiap rate-limit. */
+export class ProxyManager {
+  constructor({ single = null, list = [], auto = false } = {}) {
+    this.list = list.length ? list : single ? [single] : [];
+    this.auto = !!auto;
+    this.idx = 0;
+    this.active = !this.auto && this.list.length > 0;
+  }
+  current() {
+    return this.active && this.list.length ? this.list[this.idx % this.list.length] : null;
+  }
+  describe() {
+    if (!this.list.length) return "direct (tanpa proxy)";
+    if (this.auto && !this.active) return `auto — direct dulu, ${this.list.length} proxy siap aktif sesudah rate-limit pertama`;
+    return `${this.list.length} proxy, aktif: ${proxyLabel(this.current())}`;
+  }
+  /** Dipanggil tiap run kena rate-limit. Mengembalikan aksi yang diambil. */
+  onRateLimit() {
+    if (!this.list.length) return null;
+    if (!this.active) {
+      this.active = true;
+      return { action: "AKTIF", label: proxyLabel(this.current()) };
+    }
+    if (this.list.length > 1) {
+      this.idx = (this.idx + 1) % this.list.length;
+      return { action: "ROTASI", label: proxyLabel(this.current()) };
+    }
+    return null;
+  }
+}
+
+function createConnectAgent(proxy) {
+  return new (class extends https.Agent {
+    createConnection(options, cb) {
+      const targetHost = options.host;
+      const targetPort = options.port || 443;
+      const socket = net.connect(proxy.port, proxy.host, () => {
+        let req = `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n`;
+        if (proxy.auth) req += `Proxy-Authorization: Basic ${Buffer.from(proxy.auth).toString("base64")}\r\n`;
+        req += "\r\n";
+        socket.write(req);
+      });
+      let buf = Buffer.alloc(0);
+      const onData = (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        const idx = buf.indexOf("\r\n\r\n");
+        if (idx === -1) return;
+        socket.removeListener("data", onData);
+        const head = buf.slice(0, idx).toString("latin1");
+        if (!/^HTTP\/1\.\d 200/.test(head)) {
+          socket.destroy();
+          cb(new Error(`proxy CONNECT ditolak: ${head.split("\r\n")[0]}`));
+          return;
+        }
+        const tlsSocket = tls.connect({ socket, servername: targetHost }, () => cb(null, tlsSocket));
+        tlsSocket.on("error", cb);
+      };
+      socket.on("data", onData);
+      socket.on("error", cb);
+    }
+  })();
+}
+
+function proxiedRequestOnce(urlStr, { method = "GET", body = null, headers = {}, timeoutMs = 15000 } = {}, proxy) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const req = https.request(
+      {
+        hostname: u.hostname,
+        port: 443,
+        path: u.pathname + u.search,
+        method,
+        headers: { "User-Agent": UA, ...headers },
+        agent: createConnectAgent(proxy),
+        timeout: Math.max(1000, timeoutMs),
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString("utf8") }));
+      }
+    );
+    req.on("timeout", () => req.destroy(new Error(`proxy request timeout ${timeoutMs}ms`)));
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
 }
 
 // ------------------------------------------------------------ username X
@@ -596,13 +729,13 @@ async function registerOne(address, xUsername, prevEntry, callOpts) {
 
 // ------------------------------------------------------------ batch
 async function runBatch(entries, parsed, opts) {
-  const { usernames, tailUsername, limit, concurrency, stateFile, dryRun, force, reassignX, fallbackRandom, showProgress } = opts;
+  const { usernames, tailUsername, limit, concurrency, stateFile, dryRun, force, reassignX, fallbackRandom, showProgress, proxyManager = null } = opts;
   const state = loadState(stateFile);
   if (!state.meta || typeof state.meta !== "object") state.meta = {};
   const todoAll = limit > 0 ? entries.slice(0, limit) : entries;
   const total = todoAll.length;
   const conc = Math.min(5, Math.max(1, Math.floor(concurrency) || 2));
-  const callOpts = { timeoutMs: 15000, tries: 2 };
+  const callOpts = { timeoutMs: 15000, tries: 2, proxyProvider: () => (proxyManager ? proxyManager.current() : null) };
 
   const counts = { tercatat: 0, gagalVerif: 0, error: 0, dilewati: 0, dry: 0 };
   const outcomes = []; // {address, username, status} untuk rincian per username
@@ -632,6 +765,7 @@ async function runBatch(entries, parsed, opts) {
       ? `Username X: ${usernames.length} head (${usernames.map((u) => "@" + u).join(", ")}) · ekor @${tailUsername}`
       : `Username X: @${usernames[0]}`;
     logProgress(col.dim(`${modeLine} · state: ${stateFile}${force ? " · --force" : ""}${reassignX ? " · --reassign-x" : ""}${fallbackRandom ? " · --fallback-random" : ""}`));
+    if (proxyManager) logProgress(col.dim(`Proxy: ${proxyManager.describe()}`));
     if (fallbackWasActive) {
       logProgress(`CATATAN: fallback acak SUDAH aktif dari run sebelumnya (pemicu: ${state.meta.fallbackRandom.address} — "${state.meta.fallbackRandom.serverMessage}"). Alamat baru memakai username acak.`);
     }
@@ -757,6 +891,10 @@ async function runBatch(entries, parsed, opts) {
         if (res.failKind === "ratelimit" && !stopForRateLimit) {
           stopForRateLimit = true;
           logProgress(col.yellow(`!! SERVER MEMBATASI (rate-limit): "${res.message}" — run DIHENTIKAN DINI supaya sisa alamat tidak ikut terbakar sebagai ERROR. Jalankan lagi nanti; yang belum dicoba tidak tersentuh sama sekali.`));
+          if (proxyManager) {
+            const act = proxyManager.onRateLimit();
+            if (act) logProgress(col.cyan(`⇄ Proxy ${act.action}: sekarang lewat ${act.label} (kredensial tidak ditampilkan).`));
+          }
         }
       } finally {
         inFlight--;
@@ -950,6 +1088,23 @@ function selftest() {
   console.assert(progressBar(0, 100).includes("0/100 (0.0%)"), progressBar(0, 100));
   console.assert(progressBar(50, 100).includes("50/100 (50.0%)") && progressBar(100, 100).includes("█"), progressBar(50, 100));
   console.assert(statusBadge("TERCATAT").includes("TERCATAT") && statusBadge("ERROR").includes("ERROR"));
+  // proxy (v1.11.0): parser + label tanpa kredensial + rotasi/auto
+  const px = parseProxyUrl("http://user:secretpass@proxy.example.com:8080");
+  console.assert(px && px.host === "proxy.example.com" && px.port === 8080 && px.auth === "user:secretpass", px);
+  console.assert(proxyLabel(px) === "proxy.example.com:8080" && !proxyLabel(px).includes("secretpass"));
+  console.assert(parseProxyUrl("http://1.2.3.4:3128").auth === null);
+  console.assert(parseProxyUrl("socks5://1.2.3.4:1080") === null && parseProxyUrl("bukan-url") === null && parseProxyUrl("") === null);
+  const pf = parseProxyFileContent(["# daftar", "http://a.example:1000", "", "rusak total", "http://b.example:2000"].join("\n"));
+  console.assert(pf.proxies.length === 2 && pf.errors.length === 1 && pf.errors[0].line === 4, pf);
+  const pm = new ProxyManager({ list: pf.proxies, auto: false });
+  console.assert(pm.current().host === "a.example");
+  console.assert(pm.onRateLimit().action === "ROTASI" && pm.current().host === "b.example");
+  console.assert(pm.onRateLimit().action === "ROTASI" && pm.current().host === "a.example"); // muter balik
+  const pmAuto = new ProxyManager({ list: pf.proxies, auto: true });
+  console.assert(pmAuto.current() === null); // direct dulu
+  console.assert(pmAuto.onRateLimit().action === "AKTIF" && pmAuto.current().host === "a.example");
+  const pmSingle = new ProxyManager({ single: px, auto: false });
+  console.assert(pmSingle.current().host === "proxy.example.com" && pmSingle.onRateLimit() === null);
   // generator username acak: format valid + unik 100x
   const taken = new Set(pool);
   const gen = new Set();
@@ -1004,6 +1159,16 @@ Pakai:
                   mundur di terminal.
 --no-color        Matikan warna & penanda warna (otomatis mati juga
                   bila output diarahkan ke file/pipe atau NO_COLOR).
+--proxy <url>     Lewat proxy HTTP: http://user:pass@host:port (atau
+                  env QYRO_PROXY). Cocok untuk gateway rotating (satu
+                  URL, IP berganti di sisi penyedia).
+--proxy-file <f>  Daftar proxy 1/baris (# komentar boleh) — dipakai
+                  round-robin, ROTASI ke proxy berikutnya tiap run
+                  kena rate-limit. File ini berisi kredensial:
+                  sudah masuk .gitignore, jangan di-commit.
+--proxy-auto      Direct dulu; proxy baru AKTIF sesudah rate-limit
+                  pertama (hemat kuota proxy). Butuh --proxy/--proxy-file.
+--no-proxy        Paksa direct, abaikan --proxy & env.
 --gen-prefix <p>  Bersama --drip + --tail-x: sesudah username ekor
                   mencapai limitnya, sisa ERROR dialihkan ke username
                   generate pola <p>+angka / <p>+1 kata (maks 15 char),
@@ -1038,10 +1203,49 @@ async function main() {
     return i >= 0 ? args[i + 1] || null : null;
   };
 
+  // ---- proxy (v1.11.0): --proxy <url> / env QYRO_PROXY, --proxy-file,
+  // --proxy-auto (direct dulu, proxy aktif sesudah rate-limit pertama).
+  let proxyManager = null;
+  if (!args.includes("--no-proxy")) {
+    const proxyRaw = getVal("--proxy") || process.env.QYRO_PROXY || null;
+    const proxyFile = getVal("--proxy-file");
+    const proxyAuto = args.includes("--proxy-auto");
+    let single = null;
+    let list = [];
+    if (proxyRaw) {
+      single = parseProxyUrl(proxyRaw);
+      if (!single) {
+        console.error(`--proxy tidak valid: harus bentuk http://user:pass@host:port.`);
+        return 2;
+      }
+    }
+    if (proxyFile) {
+      if (!fs.existsSync(proxyFile)) {
+        console.error(`File proxy tidak ditemukan: ${proxyFile}`);
+        return 2;
+      }
+      const pp = parseProxyFileContent(fs.readFileSync(proxyFile, "utf8"));
+      if (pp.errors.length) {
+        for (const e of pp.errors) console.error(`proxy-file baris ${e.line}: ${e.error}`);
+        return 2;
+      }
+      if (!pp.proxies.length) {
+        console.error(`File ${proxyFile} tidak berisi proxy valid satu pun.`);
+        return 2;
+      }
+      list = pp.proxies;
+    }
+    if (proxyAuto && !single && !list.length) {
+      console.error(`--proxy-auto butuh --proxy atau --proxy-file sebagai sumber proxy-nya.`);
+      return 2;
+    }
+    if (single || list.length) proxyManager = new ProxyManager({ single, list, auto: proxyAuto });
+  }
+
   // --receipt-only
   const receiptOnly = getVal("--receipt-only");
   if (receiptOnly) {
-    const r = await callFn(FN.receipt, { receiptId: receiptOnly });
+    const r = await callFn(FN.receipt, { receiptId: receiptOnly }, { proxyProvider: () => (proxyManager ? proxyManager.current() : null) });
     console.log(JSON.stringify(r, null, 2));
     if (r && !r.__error__ && !r.__http__ && typeof r === "object") {
       if (r.wallet_address) console.log(`\nTercatat untuk wallet: ${r.wallet_address} · X: @${r.x_username ?? "?"}`);
@@ -1135,6 +1339,7 @@ async function main() {
     reassignX: args.includes("--reassign-x"),
     fallbackRandom: args.includes("--fallback-random"),
     showProgress: !args.includes("--no-progress"),
+    proxyManager,
   };
 
   // ---- mode sekali jalan (perilaku lama)

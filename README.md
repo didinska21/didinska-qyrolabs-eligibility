@@ -405,10 +405,14 @@ secara otomatis dengan jeda:
 node register.js --file hasil.txt --x-file x.txt --tail-x <usernameEkor> --gen-prefix <prefix> --drip --drip-until 2026-12-07T23:00:00+07:00
 ```
 
-- Batch diulang otomatis: jeda normal 2 menit sesudah run yang
-  berprogres, jeda 20 menit sesudah run tanpa kemajuan (server masih
-  membatasi). Run berhenti dini sendiri begitu rate-limit muncul —
-  alamat yang belum dicoba tidak tersentuh.
+- Batch diulang otomatis dengan **jeda adaptif**: sesudah run yang
+  kena limit/gagal, jeda mulai **1 menit**; bila masih gagal, jeda
+  naik bertingkat ×2 (1, 2, 4, 8, ... maks 30 menit); begitu ada
+  kemajuan, jeda **reset ke 1 menit** seperti awal. Run berhenti dini
+  sendiri begitu rate-limit muncul — alamat yang belum dicoba tidak
+  tersentuh. Selama jeda ada animasi hitung mundur; tampilan berwarna
+  (hijau TERCATAT, merah ERROR, kuning rate-limit) + progress bar —
+  warna/spinner otomatis mati bila output diarahkan ke file.
 - Sesudah username ekor terbukti mencapai limitnya, sisa ERROR
   dialihkan ke username generate pola `<prefix>` + angka / 1 kata
   bebas (maks 15 karakter), `--gen-per-user` alamat per username

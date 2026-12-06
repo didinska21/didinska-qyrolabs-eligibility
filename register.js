@@ -81,6 +81,62 @@ const FN = {
   receipt: "017a8c071de4a0d86c526575b62c36117ab84d1f7f16df0b280aee4a97bbc3b2",
 };
 
+// ------------------------------------------------------------ tampilan (v1.10.0)
+// Warna ANSI + spinner + progress bar. Warna & spinner HANYA aktif di
+// terminal interaktif (TTY) dan mati otomatis bila output diarahkan ke
+// file/pipe, bila NO_COLOR di-set, atau dengan --no-color — log tetap
+// bersih untuk dibaca mesin.
+const IS_TTY = !!process.stdout.isTTY && !process.env.NO_COLOR;
+let colorEnabled = IS_TTY;
+export function setColorEnabled(v) { colorEnabled = !!v; }
+const paint = (code) => (s) => (colorEnabled ? `\x1b[${code}m${s}\x1b[0m` : String(s));
+export const col = {
+  green: paint(32), red: paint(31), yellow: paint(33), cyan: paint(36),
+  magenta: paint(35), dim: paint(2), bold: paint(1),
+};
+export function statusBadge(status) {
+  switch (status) {
+    case "TERCATAT": return col.green("✔ TERCATAT");
+    case "ERROR": return col.red("✖ ERROR");
+    case "GAGAL_VERIF": return col.yellow("⚠ GAGAL_VERIF");
+    case "DILEWATI": return col.dim("» SUDAH TERCATAT (dilewati)");
+    default: return String(status);
+  }
+}
+export function progressBar(done, total, width = 24) {
+  if (!total) return "";
+  const ratio = Math.min(1, Math.max(0, done / total));
+  const filled = Math.round(ratio * width);
+  return `[${"█".repeat(filled)}${"░".repeat(width - filled)}] ${done}/${total} (${(ratio * 100).toFixed(1)}%)`;
+}
+const SPIN_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+export function createSpinner() {
+  if (!IS_TTY) return { start() {}, stop() {}, setText() {}, clearLine() {} };
+  let timer = null;
+  let frame = 0;
+  let current = "";
+  const render = () => {
+    process.stdout.write(`\r\x1b[K${col.cyan(SPIN_FRAMES[frame++ % SPIN_FRAMES.length])} ${current}`);
+  };
+  return {
+    start(t) { if (t !== undefined) current = t; if (!timer) { render(); timer = setInterval(render, 80); if (typeof timer.unref === "function") timer.unref(); } },
+    stop() { if (timer) { clearInterval(timer); timer = null; process.stdout.write("\r\x1b[K"); } },
+    setText(t) { current = t; },
+    clearLine() { if (timer) process.stdout.write("\r\x1b[K"); },
+  };
+}
+export const spinner = createSpinner();
+
+/** Jeda adaptif mode drip (aturan Bos): sesudah run GAGAL/limit ->
+ *  jeda mulai 1 menit; bila jeda itu belum membuka jalan, jeda naik
+ *  bertingkat (x2: 1, 2, 4, 8, ... sampai cap); begitu ada kemajuan,
+ *  jeda RESET ke 1 menit seperti awal. Murni — bisa di-selftest. */
+export function nextPauseMs({ gained, zeroStreak, baseMs, maxMs }) {
+  if (gained > 0) return { pauseMs: baseMs, zeroStreak: 0 };
+  const streak = zeroStreak + 1;
+  return { pauseMs: Math.min(maxMs, baseMs * 2 ** (streak - 1)), zeroStreak: streak };
+}
+
 // ------------------------------------------------------------ seroval codec
 // Salinan setia codec eligibility.js (port dari qyro_claim.py).
 const SER_CONST = { 0: null, 1: null, 2: true, 3: false }; // 1 = undefined -> null
@@ -550,7 +606,7 @@ async function runBatch(entries, parsed, opts) {
 
   const counts = { tercatat: 0, gagalVerif: 0, error: 0, dilewati: 0, dry: 0 };
   const outcomes = []; // {address, username, status} untuk rincian per username
-  const logProgress = (...a) => console.log(...a);
+  const logProgress = (...a) => { spinner.clearLine(); console.log(...a); };
   const fallbackWasActive = !!state.meta.fallbackRandom;
   let fallbackTriggeredThisRun = false;
   let stopForRateLimit = false;
@@ -575,7 +631,7 @@ async function runBatch(entries, parsed, opts) {
     const modeLine = usernames.length > 1 || tailUsername !== usernames[0]
       ? `Username X: ${usernames.length} head (${usernames.map((u) => "@" + u).join(", ")}) · ekor @${tailUsername}`
       : `Username X: @${usernames[0]}`;
-    logProgress(`${modeLine} · state: ${stateFile}${force ? " · --force" : ""}${reassignX ? " · --reassign-x" : ""}${fallbackRandom ? " · --fallback-random" : ""}`);
+    logProgress(col.dim(`${modeLine} · state: ${stateFile}${force ? " · --force" : ""}${reassignX ? " · --reassign-x" : ""}${fallbackRandom ? " · --fallback-random" : ""}`));
     if (fallbackWasActive) {
       logProgress(`CATATAN: fallback acak SUDAH aktif dari run sebelumnya (pemicu: ${state.meta.fallbackRandom.address} — "${state.meta.fallbackRandom.serverMessage}"). Alamat baru memakai username acak.`);
     }
@@ -632,7 +688,7 @@ async function runBatch(entries, parsed, opts) {
           outcomes.push({ address: entry.address, username: prev.xUsername || username, status: "DILEWATI" });
           completed++;
           lastProgressAt = Date.now();
-          if (showProgress) logProgress(`[${completed}/${total}] ${entry.address} @${prev.xUsername || username} — SUDAH TERCATAT (dilewati)`);
+          if (showProgress) logProgress(`[${completed}/${total}] ${entry.address} @${prev.xUsername || username} — ${statusBadge("DILEWATI")}`);
           continue;
         }
         // Username (dan receiptId) WAJIB tersimpan di state SEBELUM submit
@@ -672,7 +728,7 @@ async function runBatch(entries, parsed, opts) {
           };
           fallbackTriggeredThisRun = true;
           saveState(stateFile, state);
-          logProgress(`!! FALLBACK ACAK AKTIF — pemakaian ulang @${username} ditolak server di alamat ${entry.address}: "${res.serverMessage}". Alamat ini dan semua alamat berikutnya memakai username acak generate.`);
+          logProgress(col.magenta(`!! FALLBACK ACAK AKTIF — pemakaian ulang @${username} ditolak server di alamat ${entry.address}: "${res.serverMessage}". Alamat ini dan semua alamat berikutnya memakai username acak generate.`));
           const randomName = generateRandomUsername(usedUsernames());
           const preEntry2 = { ...preEntry, xUsername: randomName };
           state.entries[key] = preEntry2;
@@ -695,11 +751,12 @@ async function runBatch(entries, parsed, opts) {
         lastProgressAt = Date.now();
         if (showProgress) {
           const extra = res.status === "TERCATAT" ? "" : ` — ${res.message}`;
-          logProgress(`[${completed}/${total}] ${entry.address} @${resClean.xUsername || username} — ${res.status}${extra}`);
+          logProgress(`[${completed}/${total}] ${entry.address} @${resClean.xUsername || username} — ${statusBadge(res.status)}${extra}`);
+          spinner.setText(`memproses ${completed}/${total}...`);
         }
         if (res.failKind === "ratelimit" && !stopForRateLimit) {
           stopForRateLimit = true;
-          logProgress(`!! SERVER MEMBATASI (rate-limit): "${res.message}" — run DIHENTIKAN DINI supaya sisa alamat tidak ikut terbakar sebagai ERROR. Jalankan lagi nanti; yang belum dicoba tidak tersentuh sama sekali.`);
+          logProgress(col.yellow(`!! SERVER MEMBATASI (rate-limit): "${res.message}" — run DIHENTIKAN DINI supaya sisa alamat tidak ikut terbakar sebagai ERROR. Jalankan lagi nanti; yang belum dicoba tidak tersentuh sama sekali.`));
         }
       } finally {
         inFlight--;
@@ -707,10 +764,12 @@ async function runBatch(entries, parsed, opts) {
       if (nextIdx < todoAll.length) await new Promise((r) => setTimeout(r, 150));
     }
   }
+  if (showProgress && !dryRun && total > 0) spinner.start(`memproses 0/${total}...`);
   try {
     await Promise.all(Array.from({ length: Math.min(conc, todoAll.length || 1) }, () => worker()));
   } finally {
     if (heartbeat) clearInterval(heartbeat);
+    spinner.stop();
   }
 
   console.log("");
@@ -722,7 +781,12 @@ async function runBatch(entries, parsed, opts) {
     console.log(`RINGKASAN DRY-RUN: ${counts.dry} alamat akan didaftarkan · ${parsed.invalid.length} INVALID · tidak ada yang dikirim ke server, state tidak diubah.`);
     return { code: parsed.invalid.length ? 2 : 0, tercatatNow: 0, stoppedRateLimit: false, completed, total };
   }
-  console.log(`RINGKASAN: diproses ${total} · TERCATAT ${counts.tercatat} · SUDAH TERCATAT (dilewati) ${counts.dilewati} · GAGAL_VERIF ${counts.gagalVerif} · ERROR ${counts.error} · INVALID ${parsed.invalid.length}${total - completed > 0 ? ` · BELUM DICOBA ${total - completed} (run berhenti dini — rate-limit)` : ""}`);
+  console.log(col.bold(`RINGKASAN: diproses ${total} · TERCATAT ${counts.tercatat} · SUDAH TERCATAT (dilewati) ${counts.dilewati} · GAGAL_VERIF ${counts.gagalVerif} · ERROR ${counts.error} · INVALID ${parsed.invalid.length}${total - completed > 0 ? ` · BELUM DICOBA ${total - completed} (run berhenti dini — rate-limit)` : ""}`));
+  {
+    const tercatatDiState = Object.values(state.entries).filter((e) => e && e.status === "TERCATAT").length;
+    const totalDiState = Object.keys(state.entries).length;
+    console.log(`Total tercatat di state: ${col.green(progressBar(tercatatDiState, Math.max(totalDiState, total)))}`);
+  }
   // rincian per username
   const perUser = new Map();
   for (const o of outcomes) {
@@ -870,6 +934,22 @@ function selftest() {
   console.assert(rr.dialihkan === 3 && rr.usernames.length === 2, rr);
   console.assert(fakeState.entries.a.xUsername === rr.usernames[0] && fakeState.entries.b.xUsername === rr.usernames[0] && fakeState.entries.c.xUsername === rr.usernames[1], fakeState);
   console.assert(fakeState.entries.d.xUsername === "ekor_x" && fakeState.entries.e.xUsername === "head_a", fakeState);
+  // jeda adaptif drip (v1.10.0): 1 -> 2 -> 4 -> 8 -> cap; kemajuan = reset
+  const M = 60000;
+  let np = nextPauseMs({ gained: 0, zeroStreak: 0, baseMs: M, maxMs: 30 * M });
+  console.assert(np.pauseMs === 1 * M && np.zeroStreak === 1, np);
+  np = nextPauseMs({ gained: 0, zeroStreak: np.zeroStreak, baseMs: M, maxMs: 30 * M });
+  console.assert(np.pauseMs === 2 * M && np.zeroStreak === 2, np);
+  np = nextPauseMs({ gained: 0, zeroStreak: np.zeroStreak, baseMs: M, maxMs: 30 * M });
+  console.assert(np.pauseMs === 4 * M, np);
+  np = nextPauseMs({ gained: 0, zeroStreak: 10, baseMs: M, maxMs: 30 * M });
+  console.assert(np.pauseMs === 30 * M, np); // cap
+  np = nextPauseMs({ gained: 7, zeroStreak: np.zeroStreak, baseMs: M, maxMs: 30 * M });
+  console.assert(np.pauseMs === 1 * M && np.zeroStreak === 0, np); // reset
+  // progress bar + badge (tanpa warna di selftest — string polos tetap terbaca)
+  console.assert(progressBar(0, 100).includes("0/100 (0.0%)"), progressBar(0, 100));
+  console.assert(progressBar(50, 100).includes("50/100 (50.0%)") && progressBar(100, 100).includes("█"), progressBar(50, 100));
+  console.assert(statusBadge("TERCATAT").includes("TERCATAT") && statusBadge("ERROR").includes("ERROR"));
   // generator username acak: format valid + unik 100x
   const taken = new Set(pool);
   const gen = new Set();
@@ -913,10 +993,17 @@ Pakai:
                   ganti username mengikuti penugasan run ini. Tanpa ini,
                   username tersimpan di state tidak pernah diganti.
 --drip            Mode tetesan: ulangi batch otomatis dengan jeda
-                  sampai semua alamat TERCATAT (Ctrl-C aman, jalankan
-                  lagi untuk melanjutkan). Jeda tanpa kemajuan
-                  --pause-min (default 20), jeda normal --pause-ok-min
-                  (default 2). --drip-until <ISO> = tenggat berhenti.
+                  ADAPTIF sampai semua alamat TERCATAT (Ctrl-C aman,
+                  jalankan lagi untuk melanjutkan). Aturannya: sesudah
+                  run yang kena limit/gagal -> jeda 1 menit; bila masih
+                  gagal, jeda naik bertingkat x2 (1, 2, 4, 8, ... maks
+                  --pause-max-min, default 30); begitu ada kemajuan,
+                  jeda RESET ke 1 menit seperti awal. --pause-min
+                  mengubah menit awal (default 1). --drip-until <ISO>
+                  = tenggat berhenti. Selama jeda ada animasi hitung
+                  mundur di terminal.
+--no-color        Matikan warna & penanda warna (otomatis mati juga
+                  bila output diarahkan ke file/pipe atau NO_COLOR).
 --gen-prefix <p>  Bersama --drip + --tail-x: sesudah username ekor
                   mencapai limitnya, sisa ERROR dialihkan ke username
                   generate pola <p>+angka / <p>+1 kata (maks 15 char),
@@ -940,6 +1027,7 @@ Exit code: 0 bersih & >=1 TERCATAT · 1 bersih tapi 0 TERCATAT · 2 ada gagal/ar
 
 async function main() {
   const args = process.argv.slice(2);
+  if (args.includes("--no-color")) setColorEnabled(false);
   if (args.includes("--selftest")) return selftest();
   if (args.includes("--help") || args.includes("-h")) {
     usage();
@@ -1071,11 +1159,21 @@ async function main() {
     return 2;
   }
   const genPerUser = Math.min(50, Math.max(1, parseInt(getVal("--gen-per-user") || "15", 10) || 15));
-  const pauseMin = Math.max(0, parseFloat(getVal("--pause-min") || "20")) * 60000;
-  const pauseOkMin = Math.max(0, parseFloat(getVal("--pause-ok-min") || "2")) * 60000;
+  const pauseBaseMs = Math.max(0, parseFloat(getVal("--pause-min") || "1")) * 60000;
+  const pauseMaxMs = Math.max(pauseBaseMs, parseFloat(getVal("--pause-max-min") || "30")) * 60000;
   const untilRaw = getVal("--drip-until");
   const untilMs = untilRaw ? new Date(untilRaw).getTime() : NaN;
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const sleepCountdown = async (ms, label) => {
+    if (ms <= 0) return;
+    const end = Date.now() + ms;
+    spinner.start("");
+    while (Date.now() < end) {
+      const left = Math.ceil((end - Date.now()) / 1000);
+      spinner.setText(`${label} — lanjut dalam ${left} dtk`);
+      await new Promise((r) => setTimeout(r, Math.min(250, Math.max(1, end - Date.now()))));
+    }
+    spinner.stop();
+  };
   const totalEntries = parsed.entries.length;
   const stateCounts = () => {
     const st = loadState(stateFile);
@@ -1083,13 +1181,14 @@ async function main() {
     for (const e of Object.values(st.entries)) if (e && e.status === "TERCATAT") tercatat++;
     return { st, tercatat };
   };
-  console.log(`MODE DRIP: target ${totalEntries} alamat · jeda tanpa-kemajuan ${Math.round(pauseMin / 60000)} mnt · jeda normal ${Math.round(pauseOkMin / 60000)} mnt${genPrefix ? ` · generate pola "${genPrefix}*" (${genPerUser}/username) sesudah ekor @${tailUsername} mencapai limit` : ""}${Number.isFinite(untilMs) ? ` · berhenti ${new Date(untilMs).toISOString()}` : ""}. Ctrl-C aman — jalankan lagi untuk melanjutkan.`);
+  console.log(col.cyan(col.bold(`MODE DRIP: target ${totalEntries} alamat · jeda mulai ${Math.round(pauseBaseMs / 60000)} mnt, naik bertingkat x2 bila gagal (maks ${Math.round(pauseMaxMs / 60000)} mnt), reset ke awal bila ada kemajuan${genPrefix ? ` · generate pola "${genPrefix}*" (${genPerUser}/username) sesudah ekor @${tailUsername} mencapai limit` : ""}${Number.isFinite(untilMs) ? ` · berhenti ${new Date(untilMs).toISOString()}` : ""}. Ctrl-C aman — jalankan lagi untuk melanjutkan.`)));
   let iter = 0;
   let switched = false;
+  let zeroStreak = 0;
   while (true) {
     iter++;
     if (Number.isFinite(untilMs) && Date.now() > untilMs) {
-      console.log(`DRIP berhenti: tenggat --drip-until tercapai.`);
+      console.log(col.yellow(`DRIP berhenti: tenggat --drip-until tercapai.`));
       break;
     }
     const before = stateCounts().tercatat;
@@ -1097,7 +1196,7 @@ async function main() {
     const stats = await runBatch(parsed.entries, parsed, batchOpts);
     const { st, tercatat } = stateCounts();
     const gained = stats.tercatatNow;
-    console.log(`[drip ${iter}] TERCATAT total ${tercatat}/${totalEntries} (+${gained} run ini)${stats.stoppedRateLimit ? " · run berhenti rate-limit" : ""}`);
+    console.log(col.cyan(`[drip ${iter}] ${progressBar(tercatat, totalEntries)} · +${gained} run ini${stats.stoppedRateLimit ? col.yellow(" · run berhenti rate-limit") : ""}`));
     if (tercatat >= totalEntries) break;
     // transisi fase generate
     if (genPrefix && !switched && tailUsername) {
@@ -1106,15 +1205,17 @@ async function main() {
         const r = reassignErrorsToGenerated(st, tailUsername, genPrefix, genPerUser);
         saveState(stateFile, st);
         switched = true;
-        console.log(`[drip] EKOR @${tailUsername} mencapai limit (${tailRecorded} TERCATAT). ${r.dialihkan} sisa ERROR dialihkan ke ${r.usernames.length} username generate: ${r.usernames.slice(0, 5).join(", ")}${r.usernames.length > 5 ? ", ..." : ""}`);
-        await sleep(Math.min(pauseOkMin, 60000));
+        console.log(col.magenta(`[drip] EKOR @${tailUsername} mencapai limit (${tailRecorded} TERCATAT). ${r.dialihkan} sisa ERROR dialihkan ke ${r.usernames.length} username generate: ${r.usernames.slice(0, 5).join(", ")}${r.usernames.length > 5 ? ", ..." : ""}`));
+        await sleepCountdown(30000, "jeda ganti fase");
         continue;
       }
     }
-    await sleep(gained === 0 ? pauseMin : pauseOkMin);
+    const { pauseMs, zeroStreak: zs } = nextPauseMs({ gained, zeroStreak, baseMs: pauseBaseMs, maxMs: pauseMaxMs });
+    zeroStreak = zs;
+    await sleepCountdown(pauseMs, gained > 0 ? "jeda (ada kemajuan — reset ke awal)" : `jeda bertingkat (gagal ke-${zeroStreak})`);
   }
   const end = stateCounts().tercatat;
-  console.log(`DRIP SELESAI: TERCATAT ${end}/${totalEntries}.`);
+  console.log(col.bold(col.green(`DRIP SELESAI: TERCATAT ${end}/${totalEntries}.`)));
   return end >= totalEntries ? 0 : 2;
 }
 

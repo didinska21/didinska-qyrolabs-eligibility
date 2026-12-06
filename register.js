@@ -316,6 +316,46 @@ export function classifySubmitFailure(submit) {
   return { failKind: "server", serverMessage: message, message };
 }
 
+// ------------------------------------------------------------ username generate (v1.9.0)
+// Username lanjutan pola <prefix> + angka / 1 kata bebas / kata+angka,
+// dipakai mode --drip sesudah username ekor mencapai limitnya.
+export const GEN_WORDS = ["qyro", "labs", "moon", "star", "nova", "base", "koin", "cuan", "gas", "pro", "max", "alfa", "beta", "zeta", "orbit", "web3", "defi", "bos", "x", "sky", "fox", "neo", "rex", "leo", "ara", "nia", "rio", "ken", "zen"];
+
+/** Satu username generate dari prefix: format-valid, <=15 char, unik thd `taken`. */
+export function genPatternUsername(prefix, taken = new Set()) {
+  for (let attempt = 0; attempt < 500; attempt++) {
+    const pick = Math.random();
+    let cand;
+    if (pick < 0.4) cand = prefix + String(10 + Math.floor(Math.random() * 989));
+    else if (pick < 0.75) cand = prefix + GEN_WORDS[Math.floor(Math.random() * GEN_WORDS.length)];
+    else cand = prefix + GEN_WORDS[Math.floor(Math.random() * GEN_WORDS.length)] + Math.floor(Math.random() * 10);
+    if (cand.length > 15) continue;
+    if (taken.has(cand)) continue;
+    if (normalizeXUsername(cand) !== cand) continue;
+    return cand;
+  }
+  throw new Error(`gagal men-generate username unik dari prefix "${prefix}"`);
+}
+
+/** Alihkan entri ERROR ber-username `fromUsername` ke username generate
+ *  (blok `perUser` alamat per username). Entri TERCATAT & username lain
+ *  TIDAK disentuh. Mengembalikan {dialihkan, usernames:[...]}. */
+export function reassignErrorsToGenerated(state, fromUsername, prefix, perUser = 15) {
+  const errs = Object.values(state.entries).filter((e) => e && e.status === "ERROR" && e.xUsername === fromUsername);
+  const taken = new Set(Object.values(state.entries).map((e) => e && e.xUsername).filter(Boolean));
+  const usernames = [];
+  errs.forEach((e, i) => {
+    const block = Math.floor(i / Math.max(1, perUser));
+    while (usernames.length <= block) {
+      const u = genPatternUsername(prefix, taken);
+      taken.add(u);
+      usernames.push(u);
+    }
+    e.xUsername = usernames[block];
+  });
+  return { dialihkan: errs.length, usernames };
+}
+
 // ------------------------------------------------------------ parser file input
 // Menerima: (1) hasil.txt checker v1.5+ "total | address | base | qyro"
 // (+ baris headernya), (2) CSV hasil checker (header
@@ -680,7 +720,7 @@ async function runBatch(entries, parsed, opts) {
   }
   if (dryRun) {
     console.log(`RINGKASAN DRY-RUN: ${counts.dry} alamat akan didaftarkan · ${parsed.invalid.length} INVALID · tidak ada yang dikirim ke server, state tidak diubah.`);
-    return parsed.invalid.length ? 2 : 0;
+    return { code: parsed.invalid.length ? 2 : 0, tercatatNow: 0, stoppedRateLimit: false, completed, total };
   }
   console.log(`RINGKASAN: diproses ${total} · TERCATAT ${counts.tercatat} · SUDAH TERCATAT (dilewati) ${counts.dilewati} · GAGAL_VERIF ${counts.gagalVerif} · ERROR ${counts.error} · INVALID ${parsed.invalid.length}${total - completed > 0 ? ` · BELUM DICOBA ${total - completed} (run berhenti dini — rate-limit)` : ""}`);
   // rincian per username
@@ -705,9 +745,11 @@ async function runBatch(entries, parsed, opts) {
   }
   console.log(`State tersimpan: ${path.resolve(stateFile)} — SIMPAN FILE INI AMAN (receiptId = bukti registrasi untuk claim nanti).`);
   const gagal = counts.gagalVerif + counts.error + parsed.invalid.length;
-  if (gagal > 0) return 2;
-  if (counts.tercatat + counts.dilewati >= 1) return 0;
-  return 1;
+  let code;
+  if (gagal > 0) code = 2;
+  else if (counts.tercatat + counts.dilewati >= 1) code = 0;
+  else code = 1;
+  return { code, tercatatNow: counts.tercatat, stoppedRateLimit: stopForRateLimit, completed, total };
 }
 
 // ------------------------------------------------------------ selftest
@@ -807,6 +849,27 @@ function selftest() {
   console.assert(classifySubmitFailure({ __http__: 503, __raw__: "upstream error" }).failKind === "network");
   console.assert(classifySubmitFailure({ __http__: 429, __raw__: "Too Many Requests" }).failKind === "ratelimit");
   console.assert(shouldTriggerFallback({ usernameHasRecorded: true, failKind: classifySubmitFailure({ __error__: "Too many registrations. Please try later." }).failKind, serverMessage: "Too many registrations. Please try later." }) === false);
+  // username generate pola prefix (v1.9.0): format valid + unik 100x
+  const takenP = new Set(["didinska", "didinskaqyro"]);
+  const genP = new Set();
+  for (let k = 0; k < 100; k++) {
+    const g = genPatternUsername("didinska", new Set([...takenP, ...genP]));
+    console.assert(g.startsWith("didinska") && g.length <= 15 && normalizeXUsername(g) === g, g);
+    genP.add(g);
+  }
+  console.assert(genP.size === 100);
+  // reassignErrorsToGenerated: hanya ERROR ber-username ekor yang dialihkan, per blok
+  const fakeState = { version: 1, entries: {
+    a: { address: "a", xUsername: "ekor_x", status: "ERROR" },
+    b: { address: "b", xUsername: "ekor_x", status: "ERROR" },
+    c: { address: "c", xUsername: "ekor_x", status: "ERROR" },
+    d: { address: "d", xUsername: "ekor_x", status: "TERCATAT" },
+    e: { address: "e", xUsername: "head_a", status: "ERROR" },
+  } };
+  const rr = reassignErrorsToGenerated(fakeState, "ekor_x", "didinska", 2);
+  console.assert(rr.dialihkan === 3 && rr.usernames.length === 2, rr);
+  console.assert(fakeState.entries.a.xUsername === rr.usernames[0] && fakeState.entries.b.xUsername === rr.usernames[0] && fakeState.entries.c.xUsername === rr.usernames[1], fakeState);
+  console.assert(fakeState.entries.d.xUsername === "ekor_x" && fakeState.entries.e.xUsername === "head_a", fakeState);
   // generator username acak: format valid + unik 100x
   const taken = new Set(pool);
   const gen = new Set();
@@ -849,6 +912,15 @@ Pakai:
 --reassign-x      Bersama --force: alamat yang diproses ulang boleh
                   ganti username mengikuti penugasan run ini. Tanpa ini,
                   username tersimpan di state tidak pernah diganti.
+--drip            Mode tetesan: ulangi batch otomatis dengan jeda
+                  sampai semua alamat TERCATAT (Ctrl-C aman, jalankan
+                  lagi untuk melanjutkan). Jeda tanpa kemajuan
+                  --pause-min (default 20), jeda normal --pause-ok-min
+                  (default 2). --drip-until <ISO> = tenggat berhenti.
+--gen-prefix <p>  Bersama --drip + --tail-x: sesudah username ekor
+                  mencapai limitnya, sisa ERROR dialihkan ke username
+                  generate pola <p>+angka / <p>+1 kata (maks 15 char),
+                  --gen-per-user alamat per username (default 15).
 --limit <n>       Proses n alamat pertama saja (anjuran run pertama: 10).
 --concurrency <n> Default 2, maks 5.
 --state <file>    Default registrasi.json di folder kerja. Isinya
@@ -964,7 +1036,7 @@ async function main() {
   const limit = Math.max(0, parseInt(getVal("--limit") || "0", 10) || 0);
   const concurrency = Math.min(5, Math.max(1, parseInt(getVal("--concurrency") || "2", 10) || 2));
   const stateFile = getVal("--state") || "registrasi.json";
-  return runBatch(parsed.entries, parsed, {
+  const batchOpts = {
     usernames,
     tailUsername,
     limit,
@@ -975,7 +1047,75 @@ async function main() {
     reassignX: args.includes("--reassign-x"),
     fallbackRandom: args.includes("--fallback-random"),
     showProgress: !args.includes("--no-progress"),
-  });
+  };
+
+  // ---- mode sekali jalan (perilaku lama)
+  if (!args.includes("--drip")) {
+    const stats = await runBatch(parsed.entries, parsed, batchOpts);
+    return stats.code;
+  }
+
+  // ---- mode --drip (v1.9.0): ulangi batch dengan jeda sampai semua
+  // TERCATAT. Bila --gen-prefix diisi dan username ekor terbukti mencapai
+  // limitnya (TERCATAT >= --gen-per-user dan satu run penuh berhenti
+  // rate-limit tanpa tambahan), sisa ERROR ber-username ekor dialihkan
+  // ke username generate pola prefix (blok --gen-per-user per username).
+  if (batchOpts.dryRun) {
+    console.error(`--drip tidak bisa digabung --dry-run.`);
+    return 2;
+  }
+  const genPrefixRaw = getVal("--gen-prefix");
+  const genPrefix = genPrefixRaw ? normalizeXUsername(genPrefixRaw) : null;
+  if (genPrefixRaw && !genPrefix) {
+    console.error(`--gen-prefix tidak valid: "${genPrefixRaw}" (harus awalan username valid, total hasil generate <= 15 karakter).`);
+    return 2;
+  }
+  const genPerUser = Math.min(50, Math.max(1, parseInt(getVal("--gen-per-user") || "15", 10) || 15));
+  const pauseMin = Math.max(0, parseFloat(getVal("--pause-min") || "20")) * 60000;
+  const pauseOkMin = Math.max(0, parseFloat(getVal("--pause-ok-min") || "2")) * 60000;
+  const untilRaw = getVal("--drip-until");
+  const untilMs = untilRaw ? new Date(untilRaw).getTime() : NaN;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const totalEntries = parsed.entries.length;
+  const stateCounts = () => {
+    const st = loadState(stateFile);
+    let tercatat = 0;
+    for (const e of Object.values(st.entries)) if (e && e.status === "TERCATAT") tercatat++;
+    return { st, tercatat };
+  };
+  console.log(`MODE DRIP: target ${totalEntries} alamat · jeda tanpa-kemajuan ${Math.round(pauseMin / 60000)} mnt · jeda normal ${Math.round(pauseOkMin / 60000)} mnt${genPrefix ? ` · generate pola "${genPrefix}*" (${genPerUser}/username) sesudah ekor @${tailUsername} mencapai limit` : ""}${Number.isFinite(untilMs) ? ` · berhenti ${new Date(untilMs).toISOString()}` : ""}. Ctrl-C aman — jalankan lagi untuk melanjutkan.`);
+  let iter = 0;
+  let switched = false;
+  while (true) {
+    iter++;
+    if (Number.isFinite(untilMs) && Date.now() > untilMs) {
+      console.log(`DRIP berhenti: tenggat --drip-until tercapai.`);
+      break;
+    }
+    const before = stateCounts().tercatat;
+    if (before >= totalEntries) break;
+    const stats = await runBatch(parsed.entries, parsed, batchOpts);
+    const { st, tercatat } = stateCounts();
+    const gained = stats.tercatatNow;
+    console.log(`[drip ${iter}] TERCATAT total ${tercatat}/${totalEntries} (+${gained} run ini)${stats.stoppedRateLimit ? " · run berhenti rate-limit" : ""}`);
+    if (tercatat >= totalEntries) break;
+    // transisi fase generate
+    if (genPrefix && !switched && tailUsername) {
+      const tailRecorded = Object.values(st.entries).filter((e) => e && e.xUsername === tailUsername && e.status === "TERCATAT").length;
+      if (tailRecorded >= genPerUser && gained === 0 && stats.stoppedRateLimit) {
+        const r = reassignErrorsToGenerated(st, tailUsername, genPrefix, genPerUser);
+        saveState(stateFile, st);
+        switched = true;
+        console.log(`[drip] EKOR @${tailUsername} mencapai limit (${tailRecorded} TERCATAT). ${r.dialihkan} sisa ERROR dialihkan ke ${r.usernames.length} username generate: ${r.usernames.slice(0, 5).join(", ")}${r.usernames.length > 5 ? ", ..." : ""}`);
+        await sleep(Math.min(pauseOkMin, 60000));
+        continue;
+      }
+    }
+    await sleep(gained === 0 ? pauseMin : pauseOkMin);
+  }
+  const end = stateCounts().tercatat;
+  console.log(`DRIP SELESAI: TERCATAT ${end}/${totalEntries}.`);
+  return end >= totalEntries ? 0 : 2;
 }
 
 main()

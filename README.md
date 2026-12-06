@@ -394,6 +394,28 @@ Skemanya persis:
 - `x.txt` berisi daftar akun aslimu: file itu masuk `.gitignore`;
   JANGAN commit, jangan kirim isinya ke mana pun.
 
+### Mode tetesan `--drip` (v1.9.0) — menghadapi rate-limit server
+
+Server membatasi jumlah registrasi ("Too many registrations. Please
+try later.") — teramati batas per username ±18 plus batas global yang
+jenuh sesudah ledakan percobaan. `--drip` menjalankan seluruh urutan
+secara otomatis dengan jeda:
+
+```bash
+node register.js --file hasil.txt --x-file x.txt --tail-x <usernameEkor> --gen-prefix <prefix> --drip --drip-until 2026-12-07T23:00:00+07:00
+```
+
+- Batch diulang otomatis: jeda normal 2 menit sesudah run yang
+  berprogres, jeda 20 menit sesudah run tanpa kemajuan (server masih
+  membatasi). Run berhenti dini sendiri begitu rate-limit muncul —
+  alamat yang belum dicoba tidak tersentuh.
+- Sesudah username ekor terbukti mencapai limitnya, sisa ERROR
+  dialihkan ke username generate pola `<prefix>` + angka / 1 kata
+  bebas (maks 15 karakter), `--gen-per-user` alamat per username
+  (default 15, di bawah batas per-username yang teramati).
+- Ctrl-C aman kapan pun: state tersimpan per alamat, jalankan lagi
+  perintah yang sama untuk melanjutkan persis dari titik terakhir.
+
 Cara pakai yang dianjurkan:
 
 1. Jalan pertama pakai `--limit 5`, cek `registrasi.json` — 5 alamat

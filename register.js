@@ -281,12 +281,39 @@ export function resolveUsername(prevEntry, { force = false, reassignX = false, b
 /** Keputusan picu fallback — murni. Picu HANYA bila: username ini sudah
  *  punya >=1 TERCATAT (ini pemakaian ulang) DAN kegagalannya penolakan
  *  definitif server (failKind "server") DAN pesannya BUKAN pesan
- *  eligibility yang dikenal. Timeout/jaringan/5xx tidak pernah memicu. */
+ *  eligibility yang dikenal. Timeout/jaringan/5xx/rate-limit tidak
+ *  pernah memicu. */
 export function shouldTriggerFallback({ usernameHasRecorded, failKind, serverMessage } = {}) {
   if (!usernameHasRecorded) return false;
   if (failKind !== "server") return false;
   if (String(serverMessage ?? "").trim() === ELIGIBILITY_REJECT_MSG) return false;
   return true;
+}
+
+/** Pola pesan rate-limit server (gangguan SEMENTARA, bukan penolakan). */
+export const RATE_LIMIT_RE = /too many|rate.?limit|try again later|try later|slow down/i;
+
+/** Klasifikasi kegagalan submit — murni, dari bentuk respons callFn.
+ *  failKind: "server" (penolakan definitif) · "ratelimit" (dibatasi
+ *  server, coba lagi nanti) · "network" (lemparan/5xx). */
+export function classifySubmitFailure(submit) {
+  if (submit && typeof submit === "object" && submit.__error__) {
+    const serverMessage = String(submit.__error__);
+    return {
+      failKind: RATE_LIMIT_RE.test(serverMessage) ? "ratelimit" : "server",
+      serverMessage,
+      message: serverMessage,
+    };
+  }
+  const status = submit?.__http__;
+  const message = `submit HTTP ${status ?? "?"}: ${submit?.__raw__ ?? ""}`;
+  if (typeof status === "number" && status >= 500) {
+    return { failKind: "network", serverMessage: null, message };
+  }
+  if (RATE_LIMIT_RE.test(String(submit?.__raw__ ?? ""))) {
+    return { failKind: "ratelimit", serverMessage: message, message };
+  }
+  return { failKind: "server", serverMessage: message, message };
 }
 
 // ------------------------------------------------------------ parser file input
@@ -440,17 +467,7 @@ async function registerOne(address, xUsername, prevEntry, callOpts) {
     return { ...base, status: "ERROR", failKind: "network", serverMessage: null, message: `submit gagal jaringan: ${e?.message || e}` };
   }
   if (!submit || typeof submit !== "object" || submit.__error__ || submit.__http__) {
-    const msg = submit?.__error__
-      ? String(submit.__error__)
-      : `submit HTTP ${submit?.__http__ ?? "?"}: ${submit?.__raw__ ?? ""}`;
-    // __error__ = penolakan definitif server. __http__ >= 500 dianggap
-    // gangguan sesaat (network); < 500 = penolakan server.
-    const failKind = submit?.__error__
-      ? "server"
-      : typeof submit?.__http__ === "number" && submit.__http__ >= 500
-        ? "network"
-        : "server";
-    const serverMessage = submit?.__error__ ? String(submit.__error__) : msg;
+    const { failKind, serverMessage, message: msg } = classifySubmitFailure(submit);
     return { ...base, status: "ERROR", failKind, serverMessage, message: msg, submitResponse: shortJson(submit) };
   }
   // 2) verifikasi lewat fungsi receipt
@@ -496,6 +513,7 @@ async function runBatch(entries, parsed, opts) {
   const logProgress = (...a) => console.log(...a);
   const fallbackWasActive = !!state.meta.fallbackRandom;
   let fallbackTriggeredThisRun = false;
+  let stopForRateLimit = false;
 
   const usedUsernames = () => {
     const s = new Set([...usernames, ...(tailUsername ? [tailUsername] : [])]);
@@ -541,6 +559,7 @@ async function runBatch(entries, parsed, opts) {
   let nextIdx = 0;
   async function worker() {
     while (true) {
+      if (stopForRateLimit) break;
       const i = nextIdx++;
       if (i >= todoAll.length) break;
       const entry = todoAll[i];
@@ -638,6 +657,10 @@ async function runBatch(entries, parsed, opts) {
           const extra = res.status === "TERCATAT" ? "" : ` — ${res.message}`;
           logProgress(`[${completed}/${total}] ${entry.address} @${resClean.xUsername || username} — ${res.status}${extra}`);
         }
+        if (res.failKind === "ratelimit" && !stopForRateLimit) {
+          stopForRateLimit = true;
+          logProgress(`!! SERVER MEMBATASI (rate-limit): "${res.message}" — run DIHENTIKAN DINI supaya sisa alamat tidak ikut terbakar sebagai ERROR. Jalankan lagi nanti; yang belum dicoba tidak tersentuh sama sekali.`);
+        }
       } finally {
         inFlight--;
       }
@@ -659,7 +682,7 @@ async function runBatch(entries, parsed, opts) {
     console.log(`RINGKASAN DRY-RUN: ${counts.dry} alamat akan didaftarkan · ${parsed.invalid.length} INVALID · tidak ada yang dikirim ke server, state tidak diubah.`);
     return parsed.invalid.length ? 2 : 0;
   }
-  console.log(`RINGKASAN: diproses ${total} · TERCATAT ${counts.tercatat} · SUDAH TERCATAT (dilewati) ${counts.dilewati} · GAGAL_VERIF ${counts.gagalVerif} · ERROR ${counts.error} · INVALID ${parsed.invalid.length}`);
+  console.log(`RINGKASAN: diproses ${total} · TERCATAT ${counts.tercatat} · SUDAH TERCATAT (dilewati) ${counts.dilewati} · GAGAL_VERIF ${counts.gagalVerif} · ERROR ${counts.error} · INVALID ${parsed.invalid.length}${total - completed > 0 ? ` · BELUM DICOBA ${total - completed} (run berhenti dini — rate-limit)` : ""}`);
   // rincian per username
   const perUser = new Map();
   for (const o of outcomes) {
@@ -776,6 +799,14 @@ function selftest() {
   console.assert(shouldTriggerFallback({ usernameHasRecorded: true, failKind: "server", serverMessage: ELIGIBILITY_REJECT_MSG }) === false);
   console.assert(shouldTriggerFallback({ usernameHasRecorded: true, failKind: "network", serverMessage: null }) === false);
   console.assert(shouldTriggerFallback({ usernameHasRecorded: false, failKind: "server", serverMessage: "apapun" }) === false);
+  // klasifikasi kegagalan submit: rate-limit BUKAN penolakan (kasus live 6 Des:
+  // "Too many registrations" sempat memicu fallback secara keliru di v1.8.0)
+  console.assert(classifySubmitFailure({ __error__: "Too many registrations. Please try later." }).failKind === "ratelimit");
+  console.assert(classifySubmitFailure({ __error__: ELIGIBILITY_REJECT_MSG }).failKind === "server");
+  console.assert(classifySubmitFailure({ __error__: "X username already used" }).failKind === "server");
+  console.assert(classifySubmitFailure({ __http__: 503, __raw__: "upstream error" }).failKind === "network");
+  console.assert(classifySubmitFailure({ __http__: 429, __raw__: "Too Many Requests" }).failKind === "ratelimit");
+  console.assert(shouldTriggerFallback({ usernameHasRecorded: true, failKind: classifySubmitFailure({ __error__: "Too many registrations. Please try later." }).failKind, serverMessage: "Too many registrations. Please try later." }) === false);
   // generator username acak: format valid + unik 100x
   const taken = new Set(pool);
   const gen = new Set();

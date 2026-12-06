@@ -343,7 +343,7 @@ access_token umurnya pendek (±1 jam); script memperbaruinya sendiri
 pakai refresh_token (rotasi Supabase) dan menyimpan hasilnya balik ke
 `.env` dengan chmod 600, sama seperti versi Python lamanya.
 
-## Registrasi airdrop — `register.js` (baru v1.7.0)
+## Registrasi airdrop — `register.js` (v1.7.0; multi-X v1.8.0)
 
 `eligibility.js` itu READ-ONLY. Untuk MENDAFTARKAN alamat yang ELIGIBLE
 ada script terpisah: `register.js`. Registrasi di situs ternyata cuma
@@ -360,6 +360,39 @@ node register.js --file hasil.txt --x didinska0610 --dry-run   # lihat saja, tan
 node register.js --receipt-only <receiptId>                    # cek status 1 receipt
 node register.js --selftest                                    # tes offline
 ```
+
+### Mode multi-X (v1.8.0): `--x-file` + `--tail-x` + `--fallback-random`
+
+Bila kamu punya beberapa akun X dan mau membagi beban registrasi:
+
+```bash
+cp x.example.txt x.txt    # isi username ASLI kamu di x.txt (sudah .gitignore!)
+node register.js --file hasil.txt --x-file x.txt --tail-x <usernameEkor> --fallback-random --limit 10
+node register.js --file hasil.txt --x-file x.txt --tail-x <usernameEkor> --fallback-random
+```
+
+Skemanya persis:
+
+- **Head 1:1** — wallet ke-1..N (urutan file, alokasi terbesar dulu)
+  memakai username ke-1..N dari `x.txt`, satu akun satu wallet.
+- **Ekor** — semua wallet sesudah N memakai username `--tail-x` yang sama.
+- **Fallback acak** (`--fallback-random`) — kita tidak tahu apakah
+  server mengizinkan 1 username dipakai banyak wallet. Ujian alaminya
+  adalah pemakaian ulang pertama username ekor. Bila server MENOLAK
+  pemakaian ulang itu (pesan penolakan server apa pun, KECUALI pesan
+  eligibility dan kecuali error jaringan/timeout), script mengumumkan
+  pemicunya dengan pesan server persis, lalu wallet tersebut dan semua
+  wallet berikutnya memakai **username acak yang di-generate per
+  wallet**. Status fallback dicatat permanen di `registrasi.json`
+  (`meta.fallbackRandom`), jadi rerun tidak mengulang tebakan.
+- **Username tidak pernah diganti diam-diam** — username tiap alamat
+  disimpan di state SEBELUM submit pertama dan selalu dipakai ulang
+  pada rerun. Satu-satunya jalan menggantinya:
+  `--force` + `--reassign-x` bersama.
+- Ringkasan akhir berisi rincian TERCATAT/dilewati/gagal **per
+  username**, dan baris khusus bila fallback aktif.
+- `x.txt` berisi daftar akun aslimu: file itu masuk `.gitignore`;
+  JANGAN commit, jangan kirim isinya ke mana pun.
 
 Cara pakai yang dianjurkan:
 

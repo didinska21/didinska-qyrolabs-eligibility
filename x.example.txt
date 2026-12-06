@@ -1,0 +1,14 @@
+# Daftar username X "head" untuk register.js — SATU username per baris.
+# Wallet ke-1..N (urutan file hasil) memakai username ke-1..N (1 akun : 1 wallet).
+# Wallet sesudahnya memakai username ekor dari --tail-x.
+#
+# Cara pakai:
+#   cp x.example.txt x.txt   lalu isi username ASLI kamu di x.txt
+#   node register.js --file hasil.txt --x-file x.txt --tail-x <usernameEkor> --fallback-random
+#
+# PENTING: x.txt berisi daftar akun aslimu — file itu SUDAH di-.gitignore.
+# JANGAN commit x.txt, jangan kirim isinya lewat chat/screenshot publik.
+# Baris di bawah ini CONTOH PALSU, ganti dengan akunmu:
+contoh_akun_1
+contoh_akun_2
+contoh_akun_3

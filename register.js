@@ -53,8 +53,18 @@
  *   node register.js --file hasil.txt --x didinska0610
  *   node register.js --file hasil.txt --x didinska0610 --limit 5
  *   node register.js --file hasil.txt --x didinska0610 --dry-run
+ *   node register.js --file hasil.txt --x-file x.txt --tail-x <ekor> --fallback-random
  *   node register.js --receipt-only <receiptId>
  *   node register.js --selftest
+ *
+ * Multi-X (v1.8.0): --x-file memuat username "head" (1:1 untuk wallet
+ * pertama sebanyak baris file), --tail-x satu username untuk semua
+ * wallet sisanya. Username tiap alamat disimpan di state SEBELUM
+ * submit dan tidak pernah diganti diam-diam (pengecualian:
+ * --force + --reassign-x). --fallback-random: bila pemakaian ulang
+ * username ditolak server (bukan eligibility, bukan error jaringan),
+ * alamat itu + semua berikutnya beralih ke username acak generate
+ * yang disimpan permanen di state (meta.fallbackRandom).
  *
  * Exit code: 0 = bersih & >=1 TERCATAT · 1 = bersih tapi 0 TERCATAT ·
  *            2 = ada ERROR/GAGAL_VERIF/INVALID / argumen / file error
@@ -199,6 +209,84 @@ export function normalizeXUsername(input) {
     .replace(/^@/, "")
     .replace(/[/?].*$/, "");
   return /^[A-Za-z0-9_]{1,15}$/.test(t) ? t.toLowerCase() : null;
+}
+
+// ------------------------------------------------------------ multi-X (v1.8.0)
+// Skema Bos: N username pertama dari --x-file dipakai 1:1 untuk N wallet
+// pertama (urutan file input); semua wallet sesudahnya memakai SATU
+// username ekor (--tail-x). Bila server terbukti menegakkan
+// 1 username = 1 wallet (pemakaian ulang username ekor DITOLAK),
+// --fallback-random mengalihkan wallet itu + semua sesudahnya ke
+// username acak yang di-generate per wallet (tersimpan permanen di
+// state SEBELUM submit, jadi tidak pernah digambar ulang).
+
+/** Pesan penolakan eligibility yang sudah dikenal persis dari probe live. */
+export const ELIGIBILITY_REJECT_MSG = "This wallet is not eligible for the airdrop.";
+
+/** Parse isi x-file: 1 username/baris, # komentar & baris kosong diabaikan.
+ *  Mengembalikan {usernames, errors:[{line, raw, error}]} — baris invalid
+ *  TIDAK dibuang diam-diam; pemanggil wajib menggagalkan run. */
+export function parseXFileContent(content) {
+  const usernames = [];
+  const errors = [];
+  const seen = new Set();
+  const lines = String(content).split(/\r?\n/);
+  lines.forEach((rawLine, idx) => {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) return;
+    const u = normalizeXUsername(line);
+    if (!u) {
+      errors.push({ line: idx + 1, raw: rawLine, error: "username X tidak valid (harus 1-15 karakter [A-Za-z0-9_], boleh @user / URL x.com)" });
+      return;
+    }
+    if (seen.has(u)) return; // duplikat pasca-normalisasi: dedup, urutan pertama menang
+    seen.add(u);
+    usernames.push(u);
+  });
+  return { usernames, errors };
+}
+
+/** Username rencana berdasar indeks alamat (0-based): head 1:1, lalu ekor. */
+export function assignUsername(index, usernames, tailUsername) {
+  if (index < usernames.length) return usernames[index];
+  return tailUsername ?? null;
+}
+
+/** Generate username acak format-valid (huruf kecil/angka/underscore,
+ *  12-15 char, huruf di depan), unik terhadap himpunan `taken`. */
+export function generateRandomUsername(taken = new Set()) {
+  const first = "abcdefghijklmnopqrstuvwxyz";
+  const rest = "abcdefghijklmnopqrstuvwxyz0123456789_";
+  for (let attempt = 0; attempt < 500; attempt++) {
+    const len = 12 + crypto.randomInt(4); // 12..15
+    let s = first[crypto.randomInt(first.length)];
+    for (let i = 1; i < len; i++) s += rest[crypto.randomInt(rest.length)];
+    if (!taken.has(s) && normalizeXUsername(s) === s) return s;
+  }
+  throw new Error("gagal men-generate username acak yang unik");
+}
+
+/** Tentukan username satu alamat. Prioritas:
+ *  1. username TERSIMPAN di state (kecuali --force + --reassign-x bersama)
+ *  2. username acak, bila fallback sudah aktif (source "random", username null)
+ *  3. penugasan berdasar indeks (head/tail) */
+export function resolveUsername(prevEntry, { force = false, reassignX = false, byIndex = null, fallbackActive = false } = {}) {
+  if (prevEntry && prevEntry.xUsername && !(force && reassignX)) {
+    return { username: prevEntry.xUsername, source: "state" };
+  }
+  if (fallbackActive) return { username: null, source: "random" };
+  return { username: byIndex, source: "index" };
+}
+
+/** Keputusan picu fallback — murni. Picu HANYA bila: username ini sudah
+ *  punya >=1 TERCATAT (ini pemakaian ulang) DAN kegagalannya penolakan
+ *  definitif server (failKind "server") DAN pesannya BUKAN pesan
+ *  eligibility yang dikenal. Timeout/jaringan/5xx tidak pernah memicu. */
+export function shouldTriggerFallback({ usernameHasRecorded, failKind, serverMessage } = {}) {
+  if (!usernameHasRecorded) return false;
+  if (failKind !== "server") return false;
+  if (String(serverMessage ?? "").trim() === ELIGIBILITY_REJECT_MSG) return false;
+  return true;
 }
 
 // ------------------------------------------------------------ parser file input
@@ -349,13 +437,21 @@ async function registerOne(address, xUsername, prevEntry, callOpts) {
   try {
     submit = await callFn(FN.register, { address, xUsername, receiptId }, callOpts);
   } catch (e) {
-    return { ...base, status: "ERROR", message: `submit gagal jaringan: ${e?.message || e}` };
+    return { ...base, status: "ERROR", failKind: "network", serverMessage: null, message: `submit gagal jaringan: ${e?.message || e}` };
   }
   if (!submit || typeof submit !== "object" || submit.__error__ || submit.__http__) {
     const msg = submit?.__error__
       ? String(submit.__error__)
       : `submit HTTP ${submit?.__http__ ?? "?"}: ${submit?.__raw__ ?? ""}`;
-    return { ...base, status: "ERROR", message: msg, submitResponse: shortJson(submit) };
+    // __error__ = penolakan definitif server. __http__ >= 500 dianggap
+    // gangguan sesaat (network); < 500 = penolakan server.
+    const failKind = submit?.__error__
+      ? "server"
+      : typeof submit?.__http__ === "number" && submit.__http__ >= 500
+        ? "network"
+        : "server";
+    const serverMessage = submit?.__error__ ? String(submit.__error__) : msg;
+    return { ...base, status: "ERROR", failKind, serverMessage, message: msg, submitResponse: shortJson(submit) };
   }
   // 2) verifikasi lewat fungsi receipt
   let receipt;
@@ -387,15 +483,27 @@ async function registerOne(address, xUsername, prevEntry, callOpts) {
 
 // ------------------------------------------------------------ batch
 async function runBatch(entries, parsed, opts) {
-  const { xUsername, limit, concurrency, stateFile, dryRun, force, showProgress } = opts;
+  const { usernames, tailUsername, limit, concurrency, stateFile, dryRun, force, reassignX, fallbackRandom, showProgress } = opts;
   const state = loadState(stateFile);
+  if (!state.meta || typeof state.meta !== "object") state.meta = {};
   const todoAll = limit > 0 ? entries.slice(0, limit) : entries;
   const total = todoAll.length;
   const conc = Math.min(5, Math.max(1, Math.floor(concurrency) || 2));
   const callOpts = { timeoutMs: 15000, tries: 2 };
 
   const counts = { tercatat: 0, gagalVerif: 0, error: 0, dilewati: 0, dry: 0 };
+  const outcomes = []; // {address, username, status} untuk rincian per username
   const logProgress = (...a) => console.log(...a);
+  const fallbackWasActive = !!state.meta.fallbackRandom;
+  let fallbackTriggeredThisRun = false;
+
+  const usedUsernames = () => {
+    const s = new Set([...usernames, ...(tailUsername ? [tailUsername] : [])]);
+    for (const e of Object.values(state.entries)) if (e && e.xUsername) s.add(e.xUsername);
+    return s;
+  };
+  const usernameHasRecorded = (u) =>
+    Object.values(state.entries).some((e) => e && e.xUsername === u && e.status === "TERCATAT");
 
   if (showProgress) {
     let opener = dryRun
@@ -406,7 +514,13 @@ async function runBatch(entries, parsed, opts) {
     if (parsed.invalid.length) extras.push(`${parsed.invalid.length} baris invalid`);
     if (extras.length) opener += ` (${extras.join(", ")})`;
     logProgress(opener);
-    logProgress(`Username X: @${xUsername} · state: ${stateFile}${force ? " · --force (yang TERCATAT ikut diproses ulang)" : ""}`);
+    const modeLine = usernames.length > 1 || tailUsername !== usernames[0]
+      ? `Username X: ${usernames.length} head (${usernames.map((u) => "@" + u).join(", ")}) · ekor @${tailUsername}`
+      : `Username X: @${usernames[0]}`;
+    logProgress(`${modeLine} · state: ${stateFile}${force ? " · --force" : ""}${reassignX ? " · --reassign-x" : ""}${fallbackRandom ? " · --fallback-random" : ""}`);
+    if (fallbackWasActive) {
+      logProgress(`CATATAN: fallback acak SUDAH aktif dari run sebelumnya (pemicu: ${state.meta.fallbackRandom.address} — "${state.meta.fallbackRandom.serverMessage}"). Alamat baru memakai username acak.`);
+    }
   }
 
   let completed = 0;
@@ -434,9 +548,21 @@ async function runBatch(entries, parsed, opts) {
       const prev = state.entries[key];
       inFlight++;
       try {
+        const byIndex = assignUsername(i, usernames, tailUsername);
+        const resolved = resolveUsername(prev, {
+          force,
+          reassignX,
+          byIndex,
+          fallbackActive: !!state.meta.fallbackRandom,
+        });
+        let username = resolved.username;
+        if (resolved.source === "random") {
+          username = generateRandomUsername(usedUsernames());
+        }
         if (dryRun) {
           const rid = prev?.receiptId || "<uuid-baru-saat-run-asli>";
-          console.log(`[${i + 1}/${total}] DRY-RUN ${entry.address} — akan POST register {address, xUsername:"${xUsername}", receiptId:${rid}}${entry.total !== null ? ` · total ${entry.total}` : ""}`);
+          const shown = resolved.source === "random" ? "<acak-generate-saat-run-asli>" : username;
+          console.log(`[${i + 1}/${total}] DRY-RUN ${entry.address} — akan POST register {address, xUsername:"${shown}", receiptId:${rid}}${entry.total !== null ? ` · total ${entry.total}` : ""}`);
           counts.dry++;
           completed++;
           lastProgressAt = Date.now();
@@ -444,25 +570,73 @@ async function runBatch(entries, parsed, opts) {
         }
         if (shouldSkip(prev, force)) {
           counts.dilewati++;
+          outcomes.push({ address: entry.address, username: prev.xUsername || username, status: "DILEWATI" });
           completed++;
           lastProgressAt = Date.now();
-          if (showProgress) logProgress(`[${completed}/${total}] ${entry.address} — SUDAH TERCATAT (dilewati)`);
+          if (showProgress) logProgress(`[${completed}/${total}] ${entry.address} @${prev.xUsername || username} — SUDAH TERCATAT (dilewati)`);
           continue;
         }
-        const prevWithTotal = { ...(prev || {}), total: entry.total ?? prev?.total ?? undefined };
-        const res = await registerOne(entry.address, xUsername, prevWithTotal, callOpts);
+        // Username (dan receiptId) WAJIB tersimpan di state SEBELUM submit
+        // pertama — acakan/penugasan tidak pernah digambar ulang di rerun.
+        const receiptId = prev?.receiptId || crypto.randomUUID();
+        const preEntry = {
+          ...(prev || {}),
+          address: entry.address,
+          xUsername: username,
+          receiptId,
+          total: entry.total ?? prev?.total ?? undefined,
+          status: prev?.status || "PENDING",
+          at: new Date().toISOString(),
+        };
+        if (preEntry.total === undefined) delete preEntry.total;
+        state.entries[key] = preEntry;
+        saveState(stateFile, state);
+
+        let res = await registerOne(entry.address, username, preEntry, callOpts);
+
+        // ---- picu fallback acak (sekali per run; meta membuatnya permanen)
+        if (
+          fallbackRandom &&
+          !state.meta.fallbackRandom &&
+          res.status === "ERROR" &&
+          shouldTriggerFallback({
+            usernameHasRecorded: usernameHasRecorded(username),
+            failKind: res.failKind,
+            serverMessage: res.serverMessage,
+          })
+        ) {
+          state.meta.fallbackRandom = {
+            triggeredAt: new Date().toISOString(),
+            address: entry.address,
+            serverMessage: res.serverMessage,
+            previousUsername: username,
+          };
+          fallbackTriggeredThisRun = true;
+          saveState(stateFile, state);
+          logProgress(`!! FALLBACK ACAK AKTIF — pemakaian ulang @${username} ditolak server di alamat ${entry.address}: "${res.serverMessage}". Alamat ini dan semua alamat berikutnya memakai username acak generate.`);
+          const randomName = generateRandomUsername(usedUsernames());
+          const preEntry2 = { ...preEntry, xUsername: randomName };
+          state.entries[key] = preEntry2;
+          saveState(stateFile, state);
+          res = await registerOne(entry.address, randomName, preEntry2, callOpts);
+          username = randomName;
+        }
+
         if (entry.total !== null && entry.total !== undefined) res.total = entry.total;
         else if (res.total === undefined) delete res.total;
-        state.entries[key] = res;
+        // jangan simpan field internal keputusan fallback mentah-mentah berlebih
+        const { failKind, serverMessage, ...resClean } = res;
+        state.entries[key] = resClean;
         saveState(stateFile, state); // tulis SETIAP alamat selesai
         if (res.status === "TERCATAT") counts.tercatat++;
         else if (res.status === "GAGAL_VERIF") counts.gagalVerif++;
         else counts.error++;
+        outcomes.push({ address: entry.address, username: resClean.xUsername || username, status: res.status });
         completed++;
         lastProgressAt = Date.now();
         if (showProgress) {
           const extra = res.status === "TERCATAT" ? "" : ` — ${res.message}`;
-          logProgress(`[${completed}/${total}] ${entry.address} — ${res.status}${extra}`);
+          logProgress(`[${completed}/${total}] ${entry.address} @${resClean.xUsername || username} — ${res.status}${extra}`);
         }
       } finally {
         inFlight--;
@@ -486,6 +660,26 @@ async function runBatch(entries, parsed, opts) {
     return parsed.invalid.length ? 2 : 0;
   }
   console.log(`RINGKASAN: diproses ${total} · TERCATAT ${counts.tercatat} · SUDAH TERCATAT (dilewati) ${counts.dilewati} · GAGAL_VERIF ${counts.gagalVerif} · ERROR ${counts.error} · INVALID ${parsed.invalid.length}`);
+  // rincian per username
+  const perUser = new Map();
+  for (const o of outcomes) {
+    const u = o.username || "?";
+    if (!perUser.has(u)) perUser.set(u, { tercatat: 0, dilewati: 0, gagal: 0 });
+    const rec = perUser.get(u);
+    if (o.status === "TERCATAT") rec.tercatat++;
+    else if (o.status === "DILEWATI") rec.dilewati++;
+    else rec.gagal++;
+  }
+  if (perUser.size) {
+    console.log(`Rincian per username X:`);
+    for (const [u, rec] of perUser) {
+      console.log(`  @${u}: TERCATAT ${rec.tercatat} · dilewati ${rec.dilewati} · gagal ${rec.gagal}`);
+    }
+  }
+  if (state.meta.fallbackRandom) {
+    const acak = outcomes.filter((o) => o.username && !usernames.includes(o.username) && o.username !== tailUsername).length;
+    console.log(`FALLBACK ACAK: ${fallbackTriggeredThisRun ? "baru terpicu di run ini" : "sudah aktif dari run sebelumnya"} — pemicu ${state.meta.fallbackRandom.address}: "${state.meta.fallbackRandom.serverMessage}" · ${acak} alamat run ini memakai username acak.`);
+  }
   console.log(`State tersimpan: ${path.resolve(stateFile)} — SIMPAN FILE INI AMAN (receiptId = bukti registrasi untuk claim nanti).`);
   const gagal = counts.gagalVerif + counts.error + parsed.invalid.length;
   if (gagal > 0) return 2;
@@ -560,7 +754,38 @@ function selftest() {
   const wire = JSON.stringify(serEncode({ data: { address: A1, xUsername: "didinska0610", receiptId: u } }));
   const back = serDecode(JSON.parse(wire).t);
   console.assert(back.data.address === A1 && back.data.xUsername === "didinska0610" && back.data.receiptId === u, back);
-  console.log("SELFTEST OK — normalisasi username X (O()) + UUID v4 + parser 3 format (hasil.txt/CSV/polos, dedup, invalid, urutan dipertahankan) + logika skip state + codec seroval ✔");
+  // ---- multi-X (v1.8.0): parser x-file
+  const xf = parseXFileContent(["# daftar X", "", "@Head_A", "head_b", "https://x.com/Head_C/", "head_a", "  "].join("\n"));
+  console.assert(xf.errors.length === 0 && xf.usernames.join(",") === "head_a,head_b,head_c", xf);
+  const xfBad = parseXFileContent(["ok_user", "bad name!", "juga_ok_1"].join("\n"));
+  console.assert(xfBad.usernames.join(",") === "ok_user,juga_ok_1" && xfBad.errors.length === 1 && xfBad.errors[0].line === 2, xfBad);
+  // penugasan head/tail: 3 head atas 6 alamat -> 0,1,2 head; 3,4,5 tail
+  const pool = ["head_a", "head_b", "head_c"];
+  const assigned = [0, 1, 2, 3, 4, 5].map((i) => assignUsername(i, pool, "tail_x"));
+  console.assert(assigned.join(",") === "head_a,head_b,head_c,tail_x,tail_x,tail_x", assigned);
+  console.assert(assignUsername(5, pool, null) === null);
+  // resolveUsername: state menang; force saja tidak mengganti; force+reassign mengganti; fallback aktif -> random
+  console.assert(resolveUsername({ xUsername: "tersimpan" }, { byIndex: "head_a" }).username === "tersimpan");
+  console.assert(resolveUsername({ xUsername: "tersimpan" }, { force: true, byIndex: "head_a" }).username === "tersimpan");
+  console.assert(resolveUsername({ xUsername: "tersimpan" }, { force: true, reassignX: true, byIndex: "head_a" }).username === "head_a");
+  const rz = resolveUsername(null, { byIndex: "tail_x", fallbackActive: true });
+  console.assert(rz.source === "random" && rz.username === null, rz);
+  console.assert(resolveUsername(null, { byIndex: "tail_x" }).username === "tail_x");
+  // keputusan picu fallback (murni)
+  console.assert(shouldTriggerFallback({ usernameHasRecorded: true, failKind: "server", serverMessage: "X username already used" }) === true);
+  console.assert(shouldTriggerFallback({ usernameHasRecorded: true, failKind: "server", serverMessage: ELIGIBILITY_REJECT_MSG }) === false);
+  console.assert(shouldTriggerFallback({ usernameHasRecorded: true, failKind: "network", serverMessage: null }) === false);
+  console.assert(shouldTriggerFallback({ usernameHasRecorded: false, failKind: "server", serverMessage: "apapun" }) === false);
+  // generator username acak: format valid + unik 100x
+  const taken = new Set(pool);
+  const gen = new Set();
+  for (let k = 0; k < 100; k++) {
+    const g = generateRandomUsername(new Set([...taken, ...gen]));
+    console.assert(/^[a-z][a-z0-9_]{11,14}$/.test(g) && normalizeXUsername(g) === g, g);
+    gen.add(g);
+  }
+  console.assert(gen.size === 100);
+  console.log("SELFTEST OK — normalisasi username X (O()) + UUID v4 + parser 3 format (hasil.txt/CSV/polos, dedup, invalid, urutan dipertahankan) + logika skip state + codec seroval + multi-X (x-file, head/tail, resolve, picu fallback, generator acak) ✔");
   return 0;
 }
 
@@ -570,6 +795,7 @@ function usage() {
 
 Pakai:
   node register.js --file hasil.txt --x <usernameX> [--limit n] [--concurrency n] [--state registrasi.json] [--dry-run] [--force] [--no-progress]
+  node register.js --file hasil.txt --x-file x.txt --tail-x <usernameEkor> [--fallback-random] [--limit n] [--state registrasi.json] [--dry-run] [--force] [--reassign-x]
   node register.js --receipt-only <receiptId>
   node register.js --selftest
 
@@ -577,9 +803,22 @@ Pakai:
                   CSV checker (total_allocation,address,...), atau daftar
                   alamat polos 1/baris. Urutan file dipertahankan
                   (hasil.txt = alokasi terbesar dulu).
---x <username>    Username X kamu. Boleh bentuk @user, user, atau URL
-                  x.com/twitter.com — dinormalisasi persis situsnya.
---limit <n>       Proses n alamat pertama saja (anjuran run pertama: 5).
+--x <username>    Satu username X untuk SEMUA alamat. Boleh @user, user,
+                  atau URL x.com/twitter.com — dinormalisasi persis situs.
+--x-file <file>   Daftar username X "head": 1/baris (# komentar boleh).
+                  Wallet ke-1..N memakai username ke-1..N (1:1, urutan
+                  file). Wajib digabung --tail-x.
+--tail-x <user>   Username ekor: semua wallet sesudah N memakai username
+                  ini terus.
+--fallback-random Hanya bersama --x-file/--tail-x. Bila pemakaian ulang
+                  username DITOLAK server (bukti 1 username = 1 wallet),
+                  wallet itu + semua sesudahnya memakai username ACAK
+                  generate per wallet (tersimpan permanen di state).
+                  Penolakan eligibility / error jaringan TIDAK memicu.
+--reassign-x      Bersama --force: alamat yang diproses ulang boleh
+                  ganti username mengikuti penugasan run ini. Tanpa ini,
+                  username tersimpan di state tidak pernah diganti.
+--limit <n>       Proses n alamat pertama saja (anjuran run pertama: 10).
 --concurrency <n> Default 2, maks 5.
 --state <file>    Default registrasi.json di folder kerja. Isinya
                   receiptId per alamat = bukti registrasi untuk claim.
@@ -590,7 +829,8 @@ Pakai:
 
 Per alamat: submit registrasi lalu verifikasi via fungsi receipt.
 Status: TERCATAT / GAGAL_VERIF / ERROR — dicatat apa adanya di state.
-Rerun aman: yang TERCATAT dilewati; yang gagal dicoba lagi.
+Rerun aman: yang TERCATAT dilewati; yang gagal dicoba lagi dengan
+username + receiptId yang tersimpan.
 Deadline registrasi (bundle situs): 7 December 2026.
 Exit code: 0 bersih & >=1 TERCATAT · 1 bersih tapi 0 TERCATAT · 2 ada gagal/argumen error.`);
 }
@@ -631,13 +871,52 @@ async function main() {
     return 2;
   }
   const xRaw = getVal("--x");
-  if (!xRaw) {
-    console.error(`--x <usernameX> wajib diisi.`);
+  const xFile = getVal("--x-file");
+  const tailRaw = getVal("--tail-x");
+  let usernames = null;
+  let tailUsername = null;
+  if (xRaw && (xFile || tailRaw)) {
+    console.error(`--x tidak boleh digabung --x-file/--tail-x. Pilih satu mode.`);
     return 2;
   }
-  const xUsername = normalizeXUsername(xRaw);
-  if (!xUsername) {
-    console.error(`Username X tidak valid: "${xRaw}" — harus 1-15 karakter [A-Za-z0-9_] (boleh diberi @ atau URL x.com).`);
+  if (xFile) {
+    if (!tailRaw) {
+      console.error(`--x-file wajib digabung --tail-x <usernameEkor> (username untuk wallet sesudah daftar head habis).`);
+      return 2;
+    }
+    if (!fs.existsSync(xFile)) {
+      console.error(`File username tidak ditemukan: ${xFile}`);
+      return 2;
+    }
+    const xp = parseXFileContent(fs.readFileSync(xFile, "utf8"));
+    if (xp.errors.length) {
+      for (const e of xp.errors) console.error(`x-file baris ${e.line}: ${e.raw} — ${e.error}`);
+      console.error(`Perbaiki ${xFile} dulu — baris invalid tidak dibuang diam-diam.`);
+      return 2;
+    }
+    if (!xp.usernames.length) {
+      console.error(`File ${xFile} tidak berisi username valid satu pun.`);
+      return 2;
+    }
+    tailUsername = normalizeXUsername(tailRaw);
+    if (!tailUsername) {
+      console.error(`Username ekor tidak valid: "${tailRaw}".`);
+      return 2;
+    }
+    usernames = xp.usernames;
+  } else if (tailRaw) {
+    console.error(`--tail-x hanya berlaku bersama --x-file.`);
+    return 2;
+  } else if (xRaw) {
+    const xUsername = normalizeXUsername(xRaw);
+    if (!xUsername) {
+      console.error(`Username X tidak valid: "${xRaw}" — harus 1-15 karakter [A-Za-z0-9_] (boleh diberi @ atau URL x.com).`);
+      return 2;
+    }
+    usernames = [xUsername];
+    tailUsername = xUsername;
+  } else {
+    console.error(`Wajib salah satu: --x <usernameX> ATAU --x-file <file> + --tail-x <usernameEkor>.`);
     return 2;
   }
   let parsed;
@@ -655,12 +934,15 @@ async function main() {
   const concurrency = Math.min(5, Math.max(1, parseInt(getVal("--concurrency") || "2", 10) || 2));
   const stateFile = getVal("--state") || "registrasi.json";
   return runBatch(parsed.entries, parsed, {
-    xUsername,
+    usernames,
+    tailUsername,
     limit,
     concurrency,
     stateFile,
     dryRun: args.includes("--dry-run"),
     force: args.includes("--force"),
+    reassignX: args.includes("--reassign-x"),
+    fallbackRandom: args.includes("--fallback-random"),
     showProgress: !args.includes("--no-progress"),
   });
 }
